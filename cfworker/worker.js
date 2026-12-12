@@ -1,6 +1,7 @@
 import { connect } from "cloudflare:sockets";
 
-const CFG = { chunk: 64 * 1024, dnPack: 32 * 1024, dnTail: 512, dnQr: 4, upPack: 20 * 1024, concur: 4 };
+const CFG = { chunk: 64 * 1024, dnPack: 32 * 1024, dnTail: 512, dnQr: 4, upPack: 20 * 1024, maxED: 8 * 1024, concur: 4 };
+let KEY, KEY_ID;
 const TEXT = new TextEncoder();
 const MAGIC = "nudp.nakis.arpa";
 const PROOF = 56;
@@ -24,6 +25,22 @@ const cat = (...a) => {
 const toHex = b => { let s = ""; for (const v of b) s += v.toString(16).padStart(2, "0"); return s; };
 const u16 = (b, o) => (b[o] << 8) | b[o + 1];
 const u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+const early = s => {
+	if (!s || s.length > CFG.maxED * 4 / 3 + 4) return null;
+	try {
+		const t = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+		const b = new Uint8Array(t.length);
+		for (let i = 0; i < t.length; i++) b[i] = t.charCodeAt(i);
+		return b;
+	} catch { return null; }
+};
+const keyOf = async u => {
+	if (KEY_ID !== u) {
+		KEY_ID = u;
+		KEY = crypto.subtle.importKey("raw", hex(u), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+	}
+	return KEY;
+};
 const bytesOf = async d => d instanceof ArrayBuffer ? new Uint8Array(d) : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : d && typeof d.arrayBuffer === "function" ? new Uint8Array(await d.arrayBuffer()) : null;
 
 const parseAddr = p => {
@@ -133,11 +150,11 @@ const raceSprout = (f, h, p) => {
 };
 
 class Nakis {
-	constructor(ws, env, fetcher) {
+	constructor(ws, env, fetcher, ed) {
 		this.ws = ws;
 		this.fetcher = fetcher;
 		this.id = hex(env.UUID);
-		this.keyP = crypto.subtle.importKey("raw", this.id, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+		this.keyP = keyOf(env.UUID);
 		this.key = null;
 		this.dn = new Gate(b => { try { ws.send(b); } catch { this.stop(); } });
 		this.up = new Grain(CFG.upPack);
@@ -148,6 +165,7 @@ class Nakis {
 		this.streams = new Map();
 		this.seen = new Map();
 		this.sweep = 0;
+		if (ed?.length) { this.up.push(ed); Promise.resolve().then(() => this.drain()); }
 	}
 
 	onMessage(data) {
@@ -430,7 +448,7 @@ export default {
 		server.accept({ allowHalfOpen: true });
 		server.binaryType = "arraybuffer";
 		let n;
-		try { n = new Nakis(server, env, req.fetcher); } catch { return new Response("uuid", { status: 500 }); }
+		try { n = new Nakis(server, env, req.fetcher, early(req.headers.get("sec-websocket-protocol"))); } catch { return new Response("uuid", { status: 500 }); }
 		server.addEventListener("message", e => n.onMessage(e.data));
 		server.addEventListener("close", () => n.stop());
 		server.addEventListener("error", () => n.stop());
