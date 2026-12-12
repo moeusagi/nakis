@@ -1,7 +1,6 @@
 package enc
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hkdf"
@@ -14,6 +13,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const (
@@ -98,12 +99,8 @@ func keys(shared, psk, clientPub, serverPub []byte) (send, recv []byte, err erro
 	return raw[:32], raw[32:], nil
 }
 
-func gcmOf(key []byte) (cipher.AEAD, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
+func aeadOf(key []byte) (cipher.AEAD, error) {
+	return chacha20poly1305.New(key)
 }
 
 func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
@@ -200,11 +197,11 @@ type Conn struct {
 }
 
 func newConn(conn net.Conn, send, recv []byte) (*Conn, error) {
-	se, err := gcmOf(send)
+	se, err := aeadOf(send)
 	if err != nil {
 		return nil, err
 	}
-	re, err := gcmOf(recv)
+	re, err := aeadOf(recv)
 	if err != nil {
 		return nil, err
 	}
