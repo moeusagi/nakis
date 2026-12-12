@@ -161,6 +161,7 @@ type Tunnel struct {
 	moved  atomic.Int64
 	Bind   []byte
 	Sealed bool
+	WS     bool
 	Life   Life
 }
 

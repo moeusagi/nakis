@@ -240,8 +240,8 @@ body[data-view=home] #homebtn{display:none}
 <tr>
 <td><code>security</code></td>
 <td><code>tls</code></td>
-<td><code>tls</code> / <code>enc</code></td>
-<td>安全层。<code>enc</code> 可以和 <code>ws</code> / <code>nudp</code> 搭配，用 UUID 作 PSK，不需要证书、SNI 或 pin；<code>ws + enc</code> 用于 Cloudflare Workers 这类终止 TLS 的 WSS 服务端，<code>tls</code> 只决定外层是否走 WSS</td>
+<td><code>tls</code> / <code>enc</code> / <code>uuid</code></td>
+<td>安全层。<code>enc</code> 只用于 <code>nudp</code>；<code>uuid</code> 只用于 <code>ws</code>，表示 WSS 外层 TLS 由 CDN/Worker 终止、Proof 不再绑定 TLS exporter，只用 UUID HMAC 认证。<code>tls</code> 决定 ws 是否走 WSS</td>
 </tr>
 <tr>
 <td><code>ws.path</code></td>
@@ -712,7 +712,7 @@ body[data-view=home] #homebtn{display:none}
 <td><code>sec</code></td>
 <td>空</td>
 <td><code>security</code></td>
-<td><code>enc</code>；省略 = <code>tls</code>。<code>enc</code> 可配 <code>ws</code> 或 <code>nudp</code>：nudp 不带 TLS 参数，ws 用 <code>tls=1/0</code> 表示 WSS/明文 WS</td>
+<td><code>enc</code> / <code>uuid</code>；省略 = <code>tls</code>。<code>enc</code> 只能 nudp；<code>uuid</code> 只能 ws，表示 WSS 认证不绑定 TLS exporter</td>
 </tr>
 <tr>
 <td><code>path</code></td>
@@ -730,7 +730,7 @@ body[data-view=home] #homebtn{display:none}
 <td><code>tls</code></td>
 <td>开</td>
 <td><code>tls</code></td>
-<td><code>tls=0</code> 明文，<code>tls=1</code> 强制 TLS；<code>ws + enc</code> 必须显式写 <code>tls=1</code> 才能保持 WSS，否则解析器按 enc 默认关 TLS</td>
+<td><code>tls=0</code> 明文，<code>tls=1</code> 强制 TLS；<code>ws + uuid</code> 用 <code>tls=1</code> 表示 WSS，<code>tls=0</code> 表示明文 WS</td>
 </tr>
 <tr>
 <td><code>sni</code></td>
@@ -877,7 +877,7 @@ body[data-view=home] #homebtn{display:none}
 <li><strong>CA 签发、会续期的证书</strong>：不放 <code>pin</code>（否则续期后指纹变化，所有客户端失效），<code>sni</code> 必须是证书的域名。</li>
 <li>ECH：取 <code>ech_keys</code> 的第一条，<code>config</code> 前面加上 2 字节长度变成 ECHConfigList，放进 <code>ech</code>；此时必须有 <code>sni</code>。</li>
 <li><code>transport</code>：<code>nakis link -s ... -transport tcp|ws|nudp</code>。默认 tcp；ws 会写 <code>tr=ws&amp;path=...</code>，nudp 写 <code>tr=nudp</code>。</li>
-<li><code>security</code>：<code>-security enc</code> 支持 <code>nudp</code> 和 <code>ws</code>；nudp 写 <code>tr=nudp&amp;sec=enc</code> 且不带 TLS 参数，ws 写 <code>tr=ws&amp;sec=enc&amp;tls=1</code>（WSS）或 <code>tls=0</code>（明文 WS）。</li>
+<li><code>security</code>：<code>-security enc</code> 只在 <code>nudp</code> 有效，写 <code>tr=nudp&amp;sec=enc</code>；<code>-security uuid</code> 只在 <code>ws</code> 有效，写 <code>tr=ws&amp;sec=uuid&amp;tls=1</code>（WSS）或 <code>tls=0</code>（明文 WS）。</li>
 <li>一键脚本的 <code>link</code> 会为每个地址生成 <code>tcp</code>、<code>ws</code>、<code>nudp</code>（TLS 模式）和 <code>nudp-enc</code> 四个入口；明文模式跳过 nudp TLS。</li>
 </ul>
 <h3 id="cfg-4-5-最小传输示例-21">4.5 最小传输示例<a class="pl" href="#cfg-4-5-最小传输示例-21" aria-label="链接到此处">#</a></h3>
@@ -890,9 +890,9 @@ body[data-view=home] #homebtn{display:none}
 {&quot;server&quot;:&quot;example.com:443&quot;,&quot;uuid&quot;:&quot;...&quot;,&quot;transport&quot;:&quot;nudp&quot;,&quot;tls&quot;:true,
  &quot;sni&quot;:&quot;example.com&quot;}
 
-// ws + enc（Cloudflare Workers WSS；tls:true 只包外层）
+// ws + uuid（Cloudflare Workers WSS；只认证，不加密）
 {&quot;server&quot;:&quot;worker.example.com:443&quot;,&quot;uuid&quot;:&quot;...&quot;,&quot;transport&quot;:&quot;ws&quot;,
- &quot;security&quot;:&quot;enc&quot;,&quot;tls&quot;:true,&quot;sni&quot;:&quot;worker.example.com&quot;}
+ &quot;security&quot;:&quot;uuid&quot;,&quot;tls&quot;:true,&quot;sni&quot;:&quot;worker.example.com&quot;}
 
 // nudp + enc（无证书；不要写 tls / sni / pin）
 {&quot;server&quot;:&quot;example.com:443&quot;,&quot;uuid&quot;:&quot;...&quot;,&quot;transport&quot;:&quot;nudp&quot;,
@@ -1132,7 +1132,7 @@ Sec-WebSocket-Version: 13
 <li>客户端帧必须加掩码，服务端帧不能加掩码；违反者断开（1002）。只接受 binary message，文本消息直接断开。</li>
 <li>单条消息上限 16 MiB；ping 自动回 pong，close 回 close 后结束。接收端把消息 payload 当作连续字节流，nakis/tsumux 的帧边界与 WS 消息边界无关。</li>
 <li>默认路径 <code>/nakis</code>，客户端与服务端必须一致；放在 CDN 后面时用 <code>ws.host</code> 指定 Host。</li>
-<li><code>ws + enc</code> 时，WebSocket 升级完成后才做 NENC 握手；CF Workers 终止 WSS 后看到的正是这种明文 WS 流，因此服务端不需要 TLS exporter。UDP 仍不可用。</li>
+<li><code>ws + uuid</code> 时，WebSocket 升级后直接发普通 Proof/Hello，Proof 的 binding 为空；CF Workers 终止 WSS 后看到的正是这种明文 WS 流，因此服务端不需要 TLS exporter。UDP 仍不可用。</li>
 </ul>
 <p><strong>边界与失败</strong>：<code>ws.path</code> 按 URL path 精确比较，查询串不参与；服务端不校验 Host 头，<code>ws.host</code> 只用于客户端生成 Host。不做 <code>permessage-deflate</code>、不协商子协议，升级失败按普通握手失败处理。WS 只负责把字节流包进 binary message，不改变 nakis/tsumux 的帧格式；一条 WS 连接对应一个 tsumux 会话，不进入 tcp 的隧道池。</p>
 <h3 id="spec-2-6-nudp">2.6 NUDP（transport: nudp）<a class="pl" href="#spec-2-6-nudp" aria-label="链接到此处">#</a></h3>
@@ -1145,12 +1145,7 @@ Sec-WebSocket-Version: 13
 <li><code>tcp</code> 模式下第一次 UDP 请求会自动切到 NUDP；<code>ws</code> 模式不论有没有 UDP 都走 tsumux。</li>
 </ul>
 <h3 id="spec-2-7-enc">2.7 enc（security: enc）<a class="pl" href="#spec-2-7-enc" aria-label="链接到此处">#</a></h3>
-<p><code>security:"enc"</code> 可以和 <code>transport:"ws"</code> 或 <code>"nudp"</code> 搭配，不依赖 TLS exporter。顺序很重要：</p>
-<ul>
-<li><code>nudp</code>：TCP 连接上先写 <code>NENC</code>，再握手；</li>
-<li><code>ws</code>：先完成 WebSocket 升级，再在 binary 字节流里写 <code>NENC</code> 并握手；<code>tls</code> 可以为 <code>true</code>（WSS，Cloudflare 终止）或 <code>false</code>（明文 WS）。</li>
-</ul>
-<p>握手：</p>
+<p><code>security:"enc"</code> 只允许和 <code>transport:"nudp"</code> 搭配，不依赖 TLS exporter。线上先写 4 字节 <code>NENC</code>，随后是：</p>
 <div class="cb"><button class="cp" type="button">复制</button><pre><code>client hello = X25519_pub(32) | time_ns(8) | nonce(16) | HMAC-SHA256(32)
 server hello = X25519_pub(32) | HMAC-SHA256(32)
 </code></pre></div>
@@ -1168,9 +1163,20 @@ server hello = X25519_pub(32) | HMAC-SHA256(32)
 <tr><td>身份认证</td><td>UUID 作 PSK + HMAC</td><td>证书链或 pin</td></tr>
 <tr><td>数据加密</td><td>AES-256-GCM</td><td>TLS 记录层</td></tr>
 <tr><td>前向保密</td><td>每次握手临时 X25519</td><td>由 TLS 套件决定</td></tr>
-<tr><td>可承载</td><td>ws / nudp</td><td>tcp / ws / nudp</td></tr>
+<tr><td>可承载</td><td>只能 nudp</td><td>tcp / ws / nudp</td></tr>
 </tbody>
 </table></div>
+<h3 id="spec-2-8-wss-uuid">2.8 WSS uuid（security: uuid）<a class="pl" href="#spec-2-8-wss-uuid" aria-label="链接到此处">#</a></h3>
+<p><code>security:"uuid"</code> 只用于 <code>transport:"ws"</code>，是为“CDN/Worker 终止 TLS”的 WSS 服务端准备的认证方式，不加一层加密，也不改 nakis 帧：</p>
+<ul>
+<li>客户端仍然可以正常做 TLS（<code>tls:true</code>、<code>sni</code>/<code>pin</code> 照常校验），但 <strong>Proof 的 binding 置空</strong>，不再使用 <code>nakis/bind</code> exporter。</li>
+<li>WebSocket 升级完成后，客户端直接发普通 <code>[Proof][Hello]</code>；服务端用 UUID HMAC 验证 Proof。</li>
+<li>Cloudflare Worker 在边缘终止 TLS 后看到的正是明文 WS 流，因此它不需要、也拿不到客户端那条 TLS 的 exporter。</li>
+<li>服务端同时接受空 binding 和 TLS binding（WS 上），所以默认 <code>security:"tls"</code> 的直连 WSS 客户端仍可用；<code>uuid</code> 只是把“认证”从 TLS 通道绑定降为 UUID HMAC。</li>
+</ul>
+<div class="cb"><button class="cp" type="button">复制</button><pre><code>{&quot;transport&quot;:&quot;ws&quot;,&quot;security&quot;:&quot;uuid&quot;,&quot;tls&quot;:true,
+ &quot;sni&quot;:&quot;worker.example.com&quot;}</code></pre></div>
+<p>安全边界：WSS 的 TLS 保护客户端到 CDN 这一段；CDN/Worker 能看到明文目标和数据，所以 Worker 必须是可信端点。没有 TLS exporter 绑定意味着 Proof 不再与某一条 TLS 会话绑定，但 UUID、时间戳和 nonce 仍然有效；UUID 泄露的后果与 <code>enc</code> 相同。只有 WS 能用，UDP 仍不可用。</p>
 <h2 id="spec-3">3. 帧格式<a class="pl" href="#spec-3" aria-label="链接到此处">#</a></h2>
 <p>隧道上的一切（TLS 握手完成之后，或明文模式下从第一个字节开始）都是帧序列：</p>
 <div class="cb"><button class="cp" type="button">复制</button><pre><code>frame = length(2, uint16 BE)  body
@@ -2023,9 +2029,9 @@ name     = 节点名，UTF-8，百分号编码（空格 → %20，不要用 +）
 </tr>
 <tr>
 <td><code>sec</code></td>
-<td><code>enc</code></td>
+<td><code>enc</code> / <code>uuid</code></td>
 <td>tls</td>
-<td><code>security</code>；仅在 <code>tr=nudp</code> 时有效，省略 TLS 相关键</td>
+<td><code>security</code>；<code>enc</code> 仅 <code>tr=nudp</code>，<code>uuid</code> 仅 <code>tr=ws</code>（用 <code>tls=1/0</code> 区分 WSS/明文）</td>
 </tr>
 <tr>
 <td><code>path</code></td>

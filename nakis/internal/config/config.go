@@ -32,8 +32,9 @@ const (
 )
 
 const (
-	SecTLS = "tls"
-	SecEnc = "enc"
+	SecTLS  = "tls"
+	SecEnc  = "enc"
+	SecUUID = "uuid"
 )
 
 type Span time.Duration
@@ -432,14 +433,16 @@ func (c *ClientConfig) Tidy() error {
 	switch c.Security {
 	case SecTLS:
 	case SecEnc:
-		if c.Transport != TransNUDP && c.Transport != TransWS {
-			return errors.New("security enc only works with transport ws or nudp")
+		if c.Transport != TransNUDP {
+			return errors.New("security enc only works with transport nudp")
+		}
+		c.TLS = false
+	case SecUUID:
+		if c.Transport != TransWS {
+			return errors.New("security uuid only works with transport ws")
 		}
 	default:
-		return fmt.Errorf("security %q: want tls or enc", c.Security)
-	}
-	if c.Security == SecEnc && c.Transport == TransNUDP {
-		c.TLS = false
+		return fmt.Errorf("security %q: want tls, enc or uuid", c.Security)
 	}
 	if c.Transport == TransNUDP && c.Security == SecTLS && !c.TLS {
 		return errors.New("nudp with security tls needs \"tls\": true")

@@ -287,6 +287,9 @@ func tuneLink(cc *config.ClientConfig, transport, security, wsPath, wsHost strin
 	if security == config.SecEnc && transport == "" {
 		transport = config.TransNUDP
 	}
+	if security == config.SecUUID && transport == "" {
+		transport = config.TransWS
+	}
 	if transport != "" {
 		cc.Transport = transport
 	}

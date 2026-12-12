@@ -106,9 +106,6 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 		if sni != "" {
 			q["sni"] = sni
 		}
-		if c.Security == config.SecEnc && c.Transport == config.TransWS {
-			q["tls"] = "1"
-		}
 		if len(c.TLSPins) > 0 {
 			pins := make([]string, len(c.TLSPins))
 			for i, p := range c.TLSPins {
