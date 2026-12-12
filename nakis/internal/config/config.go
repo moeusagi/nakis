@@ -432,13 +432,13 @@ func (c *ClientConfig) Tidy() error {
 	switch c.Security {
 	case SecTLS:
 	case SecEnc:
-		if c.Transport != TransNUDP {
-			return errors.New("security enc only works with transport nudp")
+		if c.Transport != TransNUDP && c.Transport != TransWS {
+			return errors.New("security enc only works with transport ws or nudp")
 		}
 	default:
 		return fmt.Errorf("security %q: want tls or enc", c.Security)
 	}
-	if c.Security == SecEnc {
+	if c.Security == SecEnc && c.Transport == TransNUDP {
 		c.TLS = false
 	}
 	if c.Transport == TransNUDP && c.Security == SecTLS && !c.TLS {

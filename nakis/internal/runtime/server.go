@@ -284,7 +284,17 @@ func (l *Lair) wrap(ctx context.Context, conn net.Conn, br *bufio.Reader, bind [
 		if err != nil {
 			return nil, err
 		}
-		mc := protocol.WrapTunnel(wc, nil)
+		wr := bufio.NewReaderSize(wc, 16<<10)
+		wb := &buffered{Conn: wc, r: wr}
+		if head, _ := wr.Peek(4); bytes.HasPrefix(head, []byte("NENC")) {
+			_, _ = wr.Discard(4)
+			sc, err := l.enc.Handshake(wb)
+			if err != nil {
+				return nil, fmt.Errorf("enc: %w", err)
+			}
+			return protocol.WrapTunnel(sc, nil), nil
+		}
+		mc := protocol.WrapTunnel(wb, nil)
 		mc.Bind = bind
 		return mc, nil
 	}

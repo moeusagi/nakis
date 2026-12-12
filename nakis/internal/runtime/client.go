@@ -927,6 +927,18 @@ func (s *scout) wsLink(ctx context.Context, raw net.Conn) (*protocol.Tunnel, err
 	if err != nil {
 		return nil, err
 	}
+	if s.security == config.SecEnc {
+		if _, err := wc.Write([]byte("NENC")); err != nil {
+			_ = wc.Close()
+			return nil, err
+		}
+		sc, err := s.enc.Handshake(wc)
+		if err != nil {
+			_ = wc.Close()
+			return nil, err
+		}
+		return protocol.WrapTunnel(sc, nil), nil
+	}
 	mc := protocol.WrapTunnel(wc, nil)
 	mc.Bind = bind
 	return mc, nil

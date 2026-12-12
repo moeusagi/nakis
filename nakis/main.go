@@ -300,11 +300,15 @@ func tuneLink(cc *config.ClientConfig, transport, security, wsPath, wsHost strin
 		cc.WS.Host = wsHost
 	}
 	if cc.Security == config.SecEnc {
-		cc.Transport = config.TransNUDP
-		cc.TLS = false
-		cc.TLSPins = nil
-		cc.SNI = ""
-		cc.ECHConfig = ""
+		if cc.Transport == "" {
+			cc.Transport = config.TransNUDP
+		}
+		if cc.Transport == config.TransNUDP {
+			cc.TLS = false
+			cc.TLSPins = nil
+			cc.SNI = ""
+			cc.ECHConfig = ""
+		}
 	}
 	return nil
 }

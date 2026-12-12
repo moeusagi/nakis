@@ -100,11 +100,14 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	if c.WS.Host != "" {
 		q["host"] = c.WS.Host
 	}
-	if !c.TLS && c.Security != config.SecEnc {
+	if !c.TLS && (c.Security != config.SecEnc || c.Transport == config.TransWS) {
 		q["tls"] = "0"
 	} else if c.TLS {
 		if sni != "" {
 			q["sni"] = sni
+		}
+		if c.Security == config.SecEnc && c.Transport == config.TransWS {
+			q["tls"] = "1"
 		}
 		if len(c.TLSPins) > 0 {
 			pins := make([]string, len(c.TLSPins))
@@ -233,6 +236,9 @@ func ParseLink(link string) (Node, error) {
 		if c.Security == config.SecEnc {
 			c.TLS = false
 		}
+	}
+	if tls := q.Get("tls"); tls != "" {
+		c.TLS = tls == "1"
 	}
 	if path := q.Get("path"); path != "" {
 		c.WS.Path = path
