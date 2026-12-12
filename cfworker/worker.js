@@ -1,6 +1,14 @@
 import { connect } from "cloudflare:sockets";
 
-const CFG = { chunk: 64 * 1024, dnPack: 32 * 1024, dnTail: 512, dnQr: 4, upPack: 20 * 1024, maxED: 8 * 1024, concur: 4 };
+const UUID = "6c1c4a52-3b8e-4d9a-9a52-0d4f5f0f7a11";
+const PATH = "/nakis";
+const CHUNK = 64 * 1024;
+const DN_PACK = 32 * 1024;
+const DN_TAIL = 512;
+const DN_QR = 4;
+const UP_PACK = 20 * 1024;
+const MAX_ED = 8 * 1024;
+const CONCUR = 4;
 let KEY, KEY_ID;
 const TEXT = new TextEncoder();
 const MAGIC = "nudp.nakis.arpa";
@@ -26,7 +34,7 @@ const toHex = b => { let s = ""; for (const v of b) s += v.toString(16).padStart
 const u16 = (b, o) => (b[o] << 8) | b[o + 1];
 const u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
 const early = s => {
-	if (!s || s.length > CFG.maxED * 4 / 3 + 4) return null;
+	if (!s || s.length > MAX_ED * 4 / 3 + 4) return null;
 	try {
 		const t = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
 		const b = new Uint8Array(t.length);
@@ -107,7 +115,7 @@ class Grain {
 class Gate {
 	constructor(send) {
 		this.send = send;
-		this.g = new Grain(CFG.dnPack, true);
+		this.g = new Grain(DN_PACK, true);
 		this.timer = 0;
 		this.gen = 0;
 		this.seen = 0;
@@ -117,13 +125,13 @@ class Gate {
 		let o = 0, n = u?.byteLength || 0;
 		if (!n) return;
 		while (o < n) {
-			let room = CFG.dnPack - this.g.size;
+			let room = DN_PACK - this.g.size;
 			if (room <= 0) { this.flush(); continue; }
 			const m = Math.min(room, n - o);
 			this.g.push(u.subarray(o, o + m));
 			o += m;
 			this.gen++;
-			if (this.g.size >= CFG.dnPack - CFG.dnTail) this.flush();
+			if (this.g.size >= DN_PACK - DN_TAIL) this.flush();
 			else this.wait();
 		}
 	}
@@ -131,8 +139,8 @@ class Gate {
 		if (this.timer) return;
 		this.timer = setTimeout(() => {
 			this.timer = 0;
-			const low = Math.max(4096, CFG.dnTail * 12);
-			if (this.rounds < CFG.dnQr && (this.gen !== this.seen || this.g.size < low)) {
+			const low = Math.max(4096, DN_TAIL * 12);
+			if (this.rounds < DN_QR && (this.gen !== this.seen || this.g.size < low)) {
 				this.rounds++;
 				this.seen = this.gen;
 				return this.wait();
@@ -155,20 +163,20 @@ const dial = (f, h, p) => f?.connect ? f.connect({ hostname: h, port: p }) : con
 const sprout = (f, h, p, s = dial(f, h, p)) => s.opened.then(() => s);
 const raceSprout = (f, h, p) => {
 	if (!f?.connect && !connect) return Promise.reject(new Error("connect"));
-	if (CFG.concur <= 1) return sprout(f, h, p);
-	const ts = Array(CFG.concur).fill().map(() => sprout(f, h, p));
+	if (CONCUR <= 1) return sprout(f, h, p);
+	const ts = Array(CONCUR).fill().map(() => sprout(f, h, p));
 	return Promise.any(ts).then(w => { ts.forEach(t => t.then(s => s !== w && s.close(), () => {})); return w; });
 };
 
 class Nakis {
-	constructor(ws, env, fetcher, ed) {
+	constructor(ws, fetcher, ed) {
 		this.ws = ws;
 		this.fetcher = fetcher;
-		this.id = hex(env.UUID);
-		this.keyP = keyOf(env.UUID);
+		this.id = hex(UUID);
+		this.keyP = keyOf(UUID);
 		this.key = null;
 		this.dn = new Gate(b => { try { ws.send(b); } catch { this.stop(); } });
-		this.up = new Grain(CFG.upPack);
+		this.up = new Grain(UP_PACK);
 		this.upBusy = false;
 		this.buf = EMPTY;
 		this.ready = false;
@@ -319,7 +327,7 @@ class Nakis {
 		if (this.streams.has(id) || this.streams.size >= 256) { this.sendFrame(3, id, EMPTY); return; }
 		const a = parseAddr(data);
 		if (!a || a.kind !== 0) { this.sendFrame(3, id, EMPTY); return; }
-		const st = { id, sock: null, writer: null, reader: null, credit: WIN, wait: [], unacked: 0, up: new Grain(CFG.upPack), upBusy: false, fin: false, wfin: false, tfin: false, closed: false };
+		const st = { id, sock: null, writer: null, reader: null, credit: WIN, wait: [], unacked: 0, up: new Grain(UP_PACK), upBusy: false, fin: false, wfin: false, tfin: false, closed: false };
 		this.streams.set(id, st);
 		let sock;
 		try {
@@ -337,13 +345,13 @@ class Nakis {
 	}
 
 	async pump(st) {
-		let buf = new ArrayBuffer(CFG.chunk);
+		let buf = new ArrayBuffer(CHUNK);
 		try {
 			for (;;) {
 				const { value, done } = await st.reader.read(new Uint8Array(buf));
 				if (done || st.closed) break;
 				if (value?.byteLength) await this.streamData(st, value);
-				buf = new ArrayBuffer(CFG.chunk);
+				buf = new ArrayBuffer(CHUNK);
 			}
 		} catch {
 		}
@@ -449,17 +457,16 @@ class Nakis {
 }
 
 export default {
-	async fetch(req, env) {
+	async fetch(req) {
 		const u = new URL(req.url);
-		if (u.pathname !== (env.WS_PATH || "/nakis")) return new Response("not found", { status: 404 });
+		if (u.pathname !== PATH) return new Response("not found", { status: 404 });
 		if ((req.headers.get("Upgrade") || "").toLowerCase() !== "websocket") return new Response("upgrade", { status: 426 });
-		if (!env.UUID) return new Response("uuid", { status: 500 });
 		const pair = new WebSocketPair();
 		const [client, server] = Object.values(pair);
 		server.accept({ allowHalfOpen: true });
 		server.binaryType = "arraybuffer";
 		let n;
-		try { n = new Nakis(server, env, req.fetcher, early(req.headers.get("sec-websocket-protocol"))); } catch { return new Response("uuid", { status: 500 }); }
+		try { n = new Nakis(server, req.fetcher, early(req.headers.get("sec-websocket-protocol"))); } catch { return new Response("uuid", { status: 500 }); }
 		server.addEventListener("message", e => n.onMessage(e.data));
 		server.addEventListener("close", () => n.stop());
 		server.addEventListener("error", () => n.stop());
