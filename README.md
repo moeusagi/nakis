@@ -26,5 +26,11 @@ curl -fsSL https://raw.githubusercontent.com/n-yarvex/nakis/main/nakis-install.s
 
 ---
 
+## ☁️ Cloudflare Workers
+
+`cfworker/` 是一个可直接部署的 Cloudflare Worker 版 nakis 服务端：WSS 终止在边缘，Worker 内做 `uuid` Proof 认证、tsumux 和 TCP 出站。客户端用 `transport:"ws" + security:"uuid"`，不支持 UDP。细节见 [cfworker/README.md](cfworker/README.md)。
+
+---
+
 ## 📚 文档在这里
 https://nakis.nyarvex.top/

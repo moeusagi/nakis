@@ -1024,7 +1024,7 @@ body[data-view=home] #homebtn{display:none}
 <li><strong>角色</strong>：<em>客户端</em> = 提供 SOCKS5 入口的一端；<em>服务端</em> = 接受隧道并代为连接目标的一端。</li>
 <li><strong>隧道（tunnel）</strong>：客户端与服务端之间的一条 TCP 连接（上面可以套 TLS、enc，ws 再套 WebSocket）。<strong>会话（session）</strong>：<code>transport:"tcp"</code> 下是「对一个目标地址的 TCP 代理」，一条隧道同一时刻只承载一个会话，结束后可以复用（第 6 章）；<code>ws</code>/<code>nudp</code> 下由 tsumux 的流承载，一条隧道可以同时有多个流（第 17 章）。</li>
 <li><strong>协议版本</strong>：本文描述 <code>HelloVersion = 1</code>，认证标签 <code>nakis/auth/v1</code>。</li>
-<li><strong>源码布局</strong>：<code>main.go</code> 只负责命令行与各子系统调度；其余在 <code>internal/config</code>（配置）、<code>internal/protocol</code>（帧、Proof、合包、画像）、<code>internal/secure</code>（TLS/证书/ECH）、<code>internal/runtime</code>（客户端、服务端、UDP、mux 胶水）、<code>internal/link</code>（分享链接），以及 <code>internal/mux</code>、<code>internal/ws</code>、<code>internal/enc</code>、<code>internal/doh</code>。测试文件不随仓库发布。</li>
+<li><strong>源码布局</strong>：<code>main.go</code> 只负责命令行与各子系统调度；其余在 <code>internal/config</code>（配置）、<code>internal/protocol</code>（帧、Proof、合包、画像）、<code>internal/secure</code>（TLS/证书/ECH）、<code>internal/runtime</code>（客户端、服务端、UDP、mux 胶水）、<code>internal/link</code>（分享链接），以及 <code>internal/mux</code>、<code>internal/ws</code>、<code>internal/enc</code>、<code>internal/doh</code>，以及 <code>cfworker/</code>（Cloudflare Worker 服务端）。测试文件不随仓库发布。</li>
 </ul>
 <h2 id="spec-1">1. 总览与分层<a class="pl" href="#spec-1" aria-label="链接到此处">#</a></h2>
 <div class="cb"><button class="cp" type="button">复制</button><pre><code>应用 ──SOCKS5──▶ 客户端 ══ 外层: TCP ▸ [TLS / enc] ▸ [ws: RFC6455] ▸ nakis 帧 ▸ [ws/nudp: tsumux] ══▶ 服务端 ──TCP/UDP──▶ 目标
@@ -1176,7 +1176,7 @@ server hello = X25519_pub(32) | HMAC-SHA256(32)
 </ul>
 <div class="cb"><button class="cp" type="button">复制</button><pre><code>{&quot;transport&quot;:&quot;ws&quot;,&quot;security&quot;:&quot;uuid&quot;,&quot;tls&quot;:true,
  &quot;sni&quot;:&quot;worker.example.com&quot;}</code></pre></div>
-<p>安全边界：WSS 的 TLS 保护客户端到 CDN 这一段；CDN/Worker 能看到明文目标和数据，所以 Worker 必须是可信端点。没有 TLS exporter 绑定意味着 Proof 不再与某一条 TLS 会话绑定，但 UUID、时间戳和 nonce 仍然有效；UUID 泄露的后果与 <code>enc</code> 相同。只有 WS 能用，UDP 仍不可用。</p>
+<p>Worker 实现见 <a href="https://github.com/n-yarvex/nakis/tree/main/cfworker">cfworker/</a>；它使用同一套 Proof、Hello 和 tsumux，出站通过 Worker 的 <code>connect()</code>。安全边界：WSS 的 TLS 保护客户端到 CDN 这一段；CDN/Worker 能看到明文目标和数据，所以 Worker 必须是可信端点。没有 TLS exporter 绑定意味着 Proof 不再与某一条 TLS 会话绑定，但 UUID、时间戳和 nonce 仍然有效；UUID 泄露的后果与 <code>enc</code> 相同。只有 WS 能用，UDP 仍不可用。</p>
 <h2 id="spec-3">3. 帧格式<a class="pl" href="#spec-3" aria-label="链接到此处">#</a></h2>
 <p>隧道上的一切（TLS 握手完成之后，或明文模式下从第一个字节开始）都是帧序列：</p>
 <div class="cb"><button class="cp" type="button">复制</button><pre><code>frame = length(2, uint16 BE)  body
