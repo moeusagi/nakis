@@ -109,6 +109,9 @@ class Gate {
 		this.send = send;
 		this.g = new Grain(CFG.dnPack, true);
 		this.timer = 0;
+		this.gen = 0;
+		this.seen = 0;
+		this.rounds = 0;
 	}
 	push(u) {
 		let o = 0, n = u?.byteLength || 0;
@@ -119,6 +122,7 @@ class Gate {
 			const m = Math.min(room, n - o);
 			this.g.push(u.subarray(o, o + m));
 			o += m;
+			this.gen++;
 			if (this.g.size >= CFG.dnPack - CFG.dnTail) this.flush();
 			else this.wait();
 		}
@@ -127,11 +131,18 @@ class Gate {
 		if (this.timer) return;
 		this.timer = setTimeout(() => {
 			this.timer = 0;
+			const low = Math.max(4096, CFG.dnTail * 12);
+			if (this.rounds < CFG.dnQr && (this.gen !== this.seen || this.g.size < low)) {
+				this.rounds++;
+				this.seen = this.gen;
+				return this.wait();
+			}
 			this.flush();
 		}, 1);
 	}
 	flush() {
 		if (this.timer) { clearTimeout(this.timer); this.timer = 0; }
+		this.rounds = 0;
 		for (;;) {
 			const b = this.g.take();
 			if (!b) break;
