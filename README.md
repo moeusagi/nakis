@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/n-yarvex/nakis/main/nakis-install.s
 - `ws`：WebSocket（WSS）承载 tsumux，一条连接跑多路 TCP/UDP。
 - `nudp`：原生数据报语义的 tsumux 传输，可选 `tls` 或 `enc`。
 
-安全层 `enc` 只在 `nudp` 下可用；详细字段、帧格式、UDP 映射和版权声明见 [文档](docs/index.html)。
+安全层 `enc` 可配 `nudp` 或 `ws`；`ws + enc` 用于 Cloudflare Workers 这类终止 TLS 的 WSS 服务端。详细字段、帧格式、UDP 映射和版权声明见 [文档](docs/index.html)。
 
 ---
 
