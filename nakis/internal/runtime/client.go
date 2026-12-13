@@ -909,7 +909,9 @@ func (s *scout) wsLink(ctx context.Context, raw net.Conn) (*protocol.Tunnel, err
 	var bind []byte
 	if s.tlsCfg != nil {
 		b := protocol.NewBatcher(raw)
-		tc := tls.Client(b, s.tlsCfg)
+		cfg := s.tlsCfg.Clone()
+		cfg.NextProtos = []string{"http/1.1"}
+		tc := tls.Client(b, cfg)
 		hctx, cancel := context.WithTimeout(ctx, s.handshake)
 		err := tc.HandshakeContext(hctx)
 		cancel()
