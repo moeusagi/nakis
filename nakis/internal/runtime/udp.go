@@ -1,4 +1,4 @@
-package main
+package runtime
 
 import (
 	"bufio"
@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	. "github.com/n-yarvex/nakis/internal/protocol"
 	"io"
 	"math/big"
 	mrand "math/rand/v2"
@@ -562,7 +563,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 		_, _ = app.Write(replyFail)
 		return
 	}
-	if !ref.bind(pc.mc) {
+	if !ref.Bind(pc.mc) {
 		_ = pc.mc.Close()
 		return
 	}

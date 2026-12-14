@@ -1,4 +1,4 @@
-package main
+package link
 
 import (
 	"crypto/x509"
@@ -7,6 +7,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	. "github.com/n-yarvex/nakis/internal/config"
+	. "github.com/n-yarvex/nakis/internal/protocol"
+	. "github.com/n-yarvex/nakis/internal/secure"
 	"net"
 	"net/url"
 	"os"

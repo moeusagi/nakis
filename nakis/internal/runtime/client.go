@@ -1,10 +1,14 @@
-package main
+package runtime
 
 import (
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	. "github.com/n-yarvex/nakis/internal/config"
+	. "github.com/n-yarvex/nakis/internal/protocol"
+	. "github.com/n-yarvex/nakis/internal/resolver"
+	. "github.com/n-yarvex/nakis/internal/secure"
 	"io"
 	"log/slog"
 	"math/rand"
@@ -70,7 +74,7 @@ type sessionRef struct {
 	aborted bool
 }
 
-func (s *sessionRef) bind(mc *Tunnel) bool {
+func (s *sessionRef) Bind(mc *Tunnel) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.aborted {
@@ -330,7 +334,7 @@ func (k *Kitten) spawn() {
 }
 
 func (k *Kitten) topUp() {
-	if k.cfg.noWarm {
+	if k.cfg.NoWarm {
 		return
 	}
 	idle := k.pool.size()
@@ -464,8 +468,8 @@ func (k *Kitten) drainWindow() time.Duration {
 }
 
 func (k *Kitten) fresh(pc *purrConn) *purrConn {
-	if !pc.mc.life.drawn() {
-		pc.mc.life = newLife(k.cfg.PoolMaxUses)
+	if !pc.mc.Life.Drawn() {
+		pc.mc.Life = newLife(k.cfg.PoolMaxUses)
 	}
 	return pc
 }
@@ -481,9 +485,9 @@ func (k *Kitten) dialTCP(ctx context.Context, host string, port uint16) (*purrCo
 	}
 	pc.first = hello
 	pc.inner = tlsLike(strconv.Itoa(int(port)))
-	if !pc.mc.sealed {
-		pc.first = append(MakeProof(k.scout.id, pc.mc.bind), hello...)
-		pc.mc.sealed = true
+	if !pc.mc.Sealed {
+		pc.first = append(MakeProof(k.scout.id, pc.mc.Bind), hello...)
+		pc.mc.Sealed = true
 	}
 	return pc, nil
 }
@@ -592,7 +596,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 		}
 		return
 	}
-	if !ref.bind(pc.mc) {
+	if !ref.Bind(pc.mc) {
 		_ = pc.mc.Close()
 		return
 	}
@@ -612,7 +616,7 @@ type purrPool struct {
 
 type purrItem struct {
 	mc      *Tunnel
-	watch   *idleWatch
+	watch   *IdleWatch
 	expires time.Time
 	uses    int
 }
@@ -706,7 +710,7 @@ type purrConn struct {
 }
 
 func (p *purrConn) release() {
-	if p.broken.Load() || !p.napSent.Load() || !p.napSeen.Load() || p.mc.Dirty() || p.mc.life.spent(p.uses, p.mc.Moved()) {
+	if p.broken.Load() || !p.napSent.Load() || !p.napSeen.Load() || p.mc.Dirty() || p.mc.Life.Spent(p.uses, p.mc.Moved()) {
 		_ = p.mc.Close()
 		return
 	}
@@ -856,7 +860,7 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*Tunnel, error) {
 		return nil, err
 	}
 	mc := WrapTunnel(tc, b)
-	mc.bind = bind
+	mc.Bind = bind
 	return mc, nil
 }
 
@@ -1094,7 +1098,7 @@ func (s *shuttleRun) downstream() {
 			if errors.Is(err, ErrNap) {
 				s.pc.napSeen.Store(true)
 				if !s.appDead.Load() {
-					closeWrite(s.app)
+					CloseWrite(s.app)
 					s.armApp()
 				}
 			} else {

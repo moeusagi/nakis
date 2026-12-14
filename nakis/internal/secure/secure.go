@@ -1,4 +1,4 @@
-package main
+package secure
 
 import (
 	"crypto/ecdh"
@@ -19,6 +19,8 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/config"
 )
 
 type ClientOptions struct {
@@ -28,16 +30,10 @@ type ClientOptions struct {
 	AllowInsecure bool
 }
 
-type ECHKey struct {
-	Config string `json:"config"`
-	Key    string `json:"key"`
-	Retry  bool   `json:"retry"`
-}
-
 type ServerOptions struct {
 	CertFile string
 	KeyFile  string
-	ECHKeys  []ECHKey
+	ECHKeys  []config.ECHKey
 }
 
 func PinOf(cert *x509.Certificate) string {
@@ -228,3 +224,5 @@ func NewCert(names ...string) (certPEM, keyPEM []byte, pin string, err error) {
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	return certPEM, keyPEM, PinOf(leaf), nil
 }
+
+func NormalizePin(p string) (string, error) { return normalizePin(p) }

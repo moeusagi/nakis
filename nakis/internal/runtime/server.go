@@ -1,4 +1,4 @@
-package main
+package runtime
 
 import (
 	"context"
@@ -6,6 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	. "github.com/n-yarvex/nakis/internal/config"
+	. "github.com/n-yarvex/nakis/internal/protocol"
+	. "github.com/n-yarvex/nakis/internal/resolver"
+	. "github.com/n-yarvex/nakis/internal/secure"
 	"io"
 	"log/slog"
 	"net"
@@ -228,7 +232,7 @@ func (l *Lair) welcome(ctx context.Context, raw net.Conn) (*Tunnel, error) {
 		return nil, err
 	}
 	mc := WrapTunnel(tc, b)
-	mc.bind = bind
+	mc.Bind = bind
 	return mc, nil
 }
 
@@ -248,7 +252,7 @@ func (l *Lair) admit(mc *Tunnel) error {
 	if len(frame) < ProofSize {
 		verdict = ErrBadMac
 	} else {
-		verdict = l.guard.Accept(frame[:ProofSize], mc.bind)
+		verdict = l.guard.Accept(frame[:ProofSize], mc.Bind)
 	}
 	if verdict != nil {
 		PutBuf(frame)
@@ -722,7 +726,7 @@ func (n *nest) feed() {
 			if n.broken.Load() {
 				n.stop()
 			} else {
-				closeWrite(n.target)
+				CloseWrite(n.target)
 			}
 			return
 		}
@@ -841,5 +845,5 @@ const (
 
 func (l *Lair) quietClose(mc *Tunnel) {
 	_ = mc.Conn.SetReadDeadline(time.Now().Add(drainWait))
-	_, _ = io.CopyN(io.Discard, mc.rd, drainMax)
+	_, _ = mc.Discard(drainMax)
 }

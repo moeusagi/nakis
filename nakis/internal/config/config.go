@@ -1,4 +1,4 @@
-package main
+package config
 
 import (
 	"bytes"
@@ -12,14 +12,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/protocol"
 )
 
-const (
-	FrameCap   = BufMax - 2
-	PackCap    = FrameCap - 1
-	ShapeCap   = 16382
-	ShapeSlots = 8
-)
+type ECHKey struct {
+	Config string `json:"config"`
+	Key    string `json:"key"`
+	Retry  bool   `json:"retry"`
+}
 
 type Span time.Duration
 
@@ -69,7 +70,7 @@ type ClientConfig struct {
 	TLSPins          []string `json:"tls_pins"`
 	ECHConfig        string   `json:"ech_config"`
 
-	noWarm bool
+	NoWarm bool
 }
 
 type ServerConfig struct {
@@ -267,7 +268,7 @@ func (c *ClientConfig) Tidy() error {
 	if c.Server == "" {
 		return errors.New("server is required")
 	}
-	if _, err := ParseUUID(c.UUID); err != nil {
+	if _, err := protocol.ParseUUID(c.UUID); err != nil {
 		return fmt.Errorf("uuid: %w", err)
 	}
 	servers, err := normServers(c.Server)
@@ -303,7 +304,7 @@ func (c *ClientConfig) Tidy() error {
 	c.PoolLo = clamp(c.PoolLo, 1, 1024)
 	c.PoolHi = clamp(c.PoolHi, c.PoolLo+1, 4096)
 	c.PoolMaxUses = clamp(c.PoolMaxUses, 0, 100)
-	c.SendPack = clamp(c.SendPack, 1024, PackCap)
+	c.SendPack = clamp(c.SendPack, 1024, protocol.PackCap)
 	c.SendTail = clamp(c.SendTail, 0, c.SendPack-1)
 	c.SendQuiet = clamp(c.SendQuiet, 0, 64)
 	positive(&c.DialTimeout, 8*time.Second)
@@ -323,19 +324,19 @@ func jitterSpan(s Span) Span {
 }
 
 func checkShape(plan [][2]int) error {
-	if len(plan) > ShapeSlots {
-		return fmt.Errorf("shape_up takes at most %d ranges", ShapeSlots)
+	if len(plan) > protocol.ShapeSlots {
+		return fmt.Errorf("shape_up takes at most %d ranges", protocol.ShapeSlots)
 	}
 	for i, r := range plan {
-		if r[0] < 1 || r[1] < r[0] || r[1] > ShapeCap {
-			return fmt.Errorf("shape_up[%d]: need 1 <= min <= max <= %d", i, ShapeCap)
+		if r[0] < 1 || r[1] < r[0] || r[1] > protocol.ShapeCap {
+			return fmt.Errorf("shape_up[%d]: need 1 <= min <= max <= %d", i, protocol.ShapeCap)
 		}
 	}
 	return nil
 }
 
 func (s *ServerConfig) Tidy() error {
-	if _, err := ParseUUID(s.UUID); err != nil {
+	if _, err := protocol.ParseUUID(s.UUID); err != nil {
 		return fmt.Errorf("uuid: %w", err)
 	}
 	s.Listen = FixListen(s.Listen)
@@ -351,10 +352,10 @@ func (s *ServerConfig) Tidy() error {
 	if !s.TLS {
 		return errors.New("plaintext mode is gone; tls must stay enabled")
 	}
-	s.SendPack = clamp(s.SendPack, 1024, PackCap)
+	s.SendPack = clamp(s.SendPack, 1024, protocol.PackCap)
 	s.SendTail = clamp(s.SendTail, 0, s.SendPack-1)
 	s.SendQuiet = clamp(s.SendQuiet, 0, 64)
-	s.MergePack = clamp(s.MergePack, 1024, FrameCap)
+	s.MergePack = clamp(s.MergePack, 1024, protocol.FrameCap)
 	s.MaxQueue = clamp(s.MaxQueue, 64*1024, 256*1024*1024)
 	positive(&s.DialTimeout, 5*time.Second)
 	positive(&s.HandshakeTimeout, 10*time.Second)
@@ -378,3 +379,7 @@ func ParseLevel(name string) (slog.Level, error) {
 	}
 	return l, nil
 }
+
+func NormServers(list string) (string, error) { return normServers(list) }
+func NormHost(h string) (string, error)       { return normHost(h) }
+func NormServer(s string) (string, error)     { return normServer(s) }

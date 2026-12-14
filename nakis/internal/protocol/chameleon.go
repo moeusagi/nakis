@@ -1,4 +1,4 @@
-package main
+package protocol
 
 import (
 	"math"
@@ -71,8 +71,23 @@ func newLife(maxUses int) lifespan {
 	return l
 }
 
-func (l lifespan) drawn() bool { return l.bytes > 0 }
+func (l lifespan) Drawn() bool { return l.bytes > 0 }
 
-func (l lifespan) spent(uses int, moved int64) bool {
+func (l lifespan) Spent(uses int, moved int64) bool {
 	return (l.uses > 0 && uses >= l.uses) || (l.bytes > 0 && moved >= l.bytes)
 }
+
+const (
+	FrameCap   = BufMax - 2
+	PackCap    = FrameCap - 1
+	ShapeCap   = 16382
+	ShapeSlots = 8
+
+	PersonaFill = personaFill
+)
+
+type Life = lifespan
+
+func NewLife(maxUses int) Life                     { return newLife(maxUses) }
+func TLSLike(port string) bool                     { return tlsLike(port) }
+func PersonaPlan(up, inner bool, need int) []Range { return personaPlan(up, inner, need) }
