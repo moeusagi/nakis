@@ -1,10 +1,6 @@
 package main
 
 import (
-	"github.com/n-yarvex/nakis/internal/config"
-	"github.com/n-yarvex/nakis/internal/link"
-	"github.com/n-yarvex/nakis/internal/runtime"
-	"github.com/n-yarvex/nakis/internal/secure"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,28 +86,28 @@ func die(logger *slog.Logger, msg string, err error) {
 }
 
 func runClient(args []string) {
-	var linkArg, listen *string
+	var link, listen *string
 	path, logger, level, forced, ctx, stop := setup("client", args, "/etc/nakis/client.json", func(fs *flag.FlagSet) {
-		linkArg = fs.String("l", "", "nakis:// link to use instead of a config file")
+		link = fs.String("l", "", "nakis:// link to use instead of a config file")
 		listen = fs.String("listen", "", "listen address when using -l")
 	})
 	defer stop()
-	var cfg config.ClientConfig
+	var cfg ClientConfig
 	var err error
-	if *linkArg != "" {
-		var node link.Node
-		if node, err = link.ParseLink(*linkArg); err != nil {
+	if *link != "" {
+		var node Node
+		if node, err = ParseLink(*link); err != nil {
 			die(logger, "read link", err)
 		}
 		cfg = node.Config
 		if *listen != "" {
-			cfg.Listen = config.FixListen(*listen)
+			cfg.Listen = FixListen(*listen)
 		}
-	} else if cfg, err = config.LoadClient(path); err != nil {
+	} else if cfg, err = LoadClient(path); err != nil {
 		die(logger, "load client config", err)
 	}
 	applyLevel(level, forced, cfg.LogLevel)
-	k, err := runtime.NewKitten(cfg, logger)
+	k, err := NewKitten(cfg, logger)
 	if err != nil {
 		die(logger, "init client", err)
 	}
@@ -126,12 +122,12 @@ func runClient(args []string) {
 func runServer(args []string) {
 	path, logger, level, forced, ctx, stop := setup("server", args, "/etc/nakis/server.json", nil)
 	defer stop()
-	cfg, err := config.LoadServer(path)
+	cfg, err := LoadServer(path)
 	if err != nil {
 		die(logger, "load server config", err)
 	}
 	applyLevel(level, forced, cfg.LogLevel)
-	l, err := runtime.NewLair(cfg, logger)
+	l, err := NewLair(cfg, logger)
 	if err != nil {
 		die(logger, "init server", err)
 	}
@@ -150,7 +146,7 @@ func runCert(args []string) {
 		fmt.Fprintln(os.Stderr, "cert: -name is required")
 		os.Exit(2)
 	}
-	certPEM, keyPEM, pin, err := secure.NewCert(splitNames(*name)...)
+	certPEM, keyPEM, pin, err := NewCert(splitNames(*name)...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cert:", err)
 		os.Exit(1)
@@ -182,13 +178,13 @@ func runECH(args []string) {
 		fmt.Fprintln(os.Stderr, "ech: -public-name is required")
 		os.Exit(2)
 	}
-	kit, err := secure.NewECH(*public, byte(*id))
+	kit, err := NewECH(*public, byte(*id))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ech:", err)
 		os.Exit(1)
 	}
 	if *out != "" {
-		keys, _ := json.Marshal([]config.ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}})
+		keys, _ := json.Marshal([]ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}})
 		if err := os.MkdirAll(*out, 0o755); err != nil {
 			fmt.Fprintln(os.Stderr, "ech:", err)
 			os.Exit(1)
@@ -203,7 +199,7 @@ func runECH(args []string) {
 		}
 		return
 	}
-	server, _ := json.MarshalIndent([]config.ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
+	server, _ := json.MarshalIndent([]ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
 	fmt.Printf("server.json:\n  \"ech_keys\": %s\n\nclient.json:\n  \"ech_config\": %q\n", server, kit.ConfigList)
 }
 
@@ -216,10 +212,6 @@ func runLink(args []string) {
 	nopin := fs.Bool("nopin", false, "leave the certificate pin out (for CA-signed certificates that get renewed)")
 	port := fs.Int("port", 0, "public port when it differs from the listen port (with -s)")
 	name := fs.String("name", "", "node name shown in the client")
-	transport := fs.String("transport", "", "transport for the link: tcp, ws or nudp")
-	security := fs.String("security", "", "security for nudp: tls or enc")
-	wsPath := fs.String("ws-path", "", "WebSocket path for a ws link")
-	wsHost := fs.String("ws-host", "", "WebSocket Host header for a ws link")
 	dec := fs.String("d", "", "link to decode")
 	_ = fs.Parse(args)
 	fail := func(err error) {
@@ -228,7 +220,7 @@ func runLink(args []string) {
 	}
 	switch {
 	case *dec != "":
-		node, err := link.ParseLink(*dec)
+		node, err := ParseLink(*dec)
 		if err != nil {
 			fail(err)
 		}
@@ -237,7 +229,7 @@ func runLink(args []string) {
 		if *host == "" {
 			fail(errors.New("-host is required with -s"))
 		}
-		sc, err := config.LoadServer(*spath)
+		sc, err := LoadServer(*spath)
 		if err != nil {
 			fail(err)
 		}
@@ -245,33 +237,27 @@ func runLink(args []string) {
 		if serverName == "" && net.ParseIP(*host) == nil {
 			serverName = *host
 		}
-		cc, err := link.LinkFromServer(sc, *host, serverName, *port)
+		cc, err := LinkFromServer(sc, *host, serverName, *port)
 		if err != nil {
-			fail(err)
-		}
-		if err := tuneLink(&cc, *transport, *security, *wsPath, *wsHost); err != nil {
 			fail(err)
 		}
 		if *nopin {
 			cc.TLSPins = nil
+			if err := cc.Tidy(); err != nil {
+				fail(err)
+			}
 		}
-		if err := cc.Tidy(); err != nil {
-			fail(err)
-		}
-		out, err := link.FormatLink(cc, *name)
+		out, err := FormatLink(cc, *name)
 		if err != nil {
 			fail(err)
 		}
 		fmt.Println(out)
 	case *cpath != "":
-		cc, err := config.LoadClient(*cpath)
+		cc, err := LoadClient(*cpath)
 		if err != nil {
 			fail(err)
 		}
-		if err := tuneLink(&cc, *transport, *security, *wsPath, *wsHost); err != nil {
-			fail(err)
-		}
-		out, err := link.FormatLink(cc, *name)
+		out, err := FormatLink(cc, *name)
 		if err != nil {
 			fail(err)
 		}
@@ -281,42 +267,7 @@ func runLink(args []string) {
 	}
 }
 
-func tuneLink(cc *config.ClientConfig, transport, security, wsPath, wsHost string) error {
-	transport = strings.ToLower(strings.TrimSpace(transport))
-	security = strings.ToLower(strings.TrimSpace(security))
-	if security == config.SecEnc && transport == "" {
-		transport = config.TransNUDP
-	}
-	if security == config.SecUUID && transport == "" {
-		transport = config.TransWS
-	}
-	if transport != "" {
-		cc.Transport = transport
-	}
-	if security != "" {
-		cc.Security = security
-	}
-	if wsPath != "" {
-		cc.WS.Path = wsPath
-	}
-	if wsHost != "" {
-		cc.WS.Host = wsHost
-	}
-	if cc.Security == config.SecEnc {
-		if cc.Transport == "" {
-			cc.Transport = config.TransNUDP
-		}
-		if cc.Transport == config.TransNUDP {
-			cc.TLS = false
-			cc.TLSPins = nil
-			cc.SNI = ""
-			cc.ECHConfig = ""
-		}
-	}
-	return nil
-}
-
-func printClientJSON(n link.Node) {
+func printClientJSON(n Node) {
 	out, _ := json.MarshalIndent(n.Config, "", "  ")
 	fmt.Println(string(out))
 }
@@ -350,7 +301,7 @@ func runSub(args []string) {
 		fmt.Fprintln(os.Stderr, "sub:", err)
 		os.Exit(1)
 	}
-	nodes, errs := link.ParseSubscription(body)
+	nodes, errs := ParseSubscription(body)
 	for _, e := range errs {
 		fmt.Fprintln(os.Stderr, "sub: skipped:", e)
 	}
@@ -391,7 +342,7 @@ func applyLevel(lv *slog.LevelVar, forced bool, name string) {
 	if forced {
 		return
 	}
-	if l, err := config.ParseLevel(name); err == nil {
+	if l, err := ParseLevel(name); err == nil {
 		lv.Set(l)
 	}
 }

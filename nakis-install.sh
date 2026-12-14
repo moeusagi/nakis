@@ -27,14 +27,14 @@
 #   NAKIS_PORT=8443          监听端口            NAKIS_PUBLIC_PORT=443  对外端口（端口转发时才需要）
 #   NAKIS_BIND=0.0.0.0       监听地址            NAKIS_UUID=<uuid>      不给就随机生成
 #   NAKIS_NODE_NAME=nakis    客户端里显示的节点名
-#   NAKIS_TLS_MODE=self|own
+#   NAKIS_TLS_MODE=self|own|plain
 #   NAKIS_CERT_SRC=<证书文件> NAKIS_KEY_SRC=<私钥文件>   （own 模式）
 #   NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
-#   NAKIS_DNS=https://1.1.1.1/dns-query,https://8.8.8.8/dns-query  NAKIS_ALLOW_PRIVATE=true|false  NAKIS_MAX_CONNS=4096
+#   NAKIS_DNS=1.1.1.1,8.8.8.8  NAKIS_ALLOW_PRIVATE=true|false  NAKIS_MAX_CONNS=4096
 #   NAKIS_KEEPALIVE=15s  NAKIS_CONGESTION=bbr  NAKIS_LOG_LEVEL=info|debug|warn|error
 #   NAKIS_DIAL_TIMEOUT NAKIS_HANDSHAKE_TIMEOUT NAKIS_IDLE_TIMEOUT NAKIS_SHUTDOWN_TIMEOUT
 #   NAKIS_HALF_CLOSE_TIMEOUT=2m  半关闭后另一个方向最多空闲多久（超过就收尾）
-#   NAKIS_UDP=true|false  是否承载 UDP（NUDP）   NAKIS_UDP_IDLE_TIMEOUT=5m
+#   NAKIS_UDP=true|false  是否承载 UDP（UoT）   NAKIS_UDP_IDLE_TIMEOUT=5m  NAKIS_UDP_JITTER=8ms
 #   NAKIS_SEND_PACK NAKIS_SEND_TAIL NAKIS_SEND_QUIET NAKIS_MERGE_PACK NAKIS_MAX_QUEUE
 # 其他：
 #   NAKIS_YES=1          不提问，全部用环境变量 / 当前值 / 默认值
@@ -114,16 +114,15 @@ validate() {
     level)  [ "$v" = debug ] || [ "$v" = info ] || [ "$v" = warn ] || [ "$v" = error ] ;;
     cc)     [[ "$v" =~ ^[a-z0-9_-]{1,15}$ ]] ;;
     host)   [[ "$v" =~ ^[A-Za-z0-9._:-]+$ ]] && [[ "$v" != *..* ]] ;;
-    path)   [[ "$v" == /* ]] && [[ "$v" != *..* ]] && [[ "$v" != *[[:space:]]* ]] ;;
     hosts)  local h; [ -n "$v" ] || return 1
             while IFS= read -r h; do validate host "$h" || return 1; done < <(tr ',' '\n' <<<"$v") ;;
     dns)    local d; while IFS= read -r d; do
               [ -n "$d" ] || return 1
-              [[ "$d" =~ ^https://[^[:space:]]+$ ]] || return 1
+              [[ "$d" =~ ^[0-9A-Fa-f:.]+$ ]] || [[ "$d" =~ ^\[[0-9A-Fa-f:.]+\]:[0-9]+$ ]] || [[ "$d" =~ ^[0-9.]+:[0-9]+$ ]] || return 1
             done < <(tr ',' '\n' <<<"$v") ;;
     bind)   [[ "$v" =~ ^[0-9A-Fa-f:.]+$ ]] ;;
     name)   [ "${#v}" -le 60 ] && [[ "$v" != *[\"\\\&\#\?%\$\`]* ]] && [[ "$v" =~ ^[^[:cntrl:]]+$ ]] ;;
-    tls)    [ "$v" = self ] || [ "$v" = own ] ;;
+    tls)    [ "$v" = self ] || [ "$v" = own ] || [ "$v" = plain ] ;;
     file)   [ -f "$v" ] && [ -r "$v" ] ;;
     *)      return 1 ;;
   esac
@@ -134,15 +133,15 @@ validate() {
 KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC
       DNS ALLOW_PRIVATE MAX_CONNS KEEPALIVE CONGESTION LOG_LEVEL
       DIAL_TIMEOUT HANDSHAKE_TIMEOUT IDLE_TIMEOUT SHUTDOWN_TIMEOUT HALF_CLOSE_TIMEOUT
-      UDP UDP_IDLE_TIMEOUT
+      UDP UDP_IDLE_TIMEOUT UDP_JITTER
       SEND_PACK SEND_TAIL SEND_QUIET MERGE_PACK MAX_QUEUE)
 
 set_defaults() {
   HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; UUID=; NODE_NAME=nakis
-  TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=1; ECH_PUBLIC=cloudflare-ech.com
-  DNS=; ALLOW_PRIVATE=false; MAX_CONNS=4096; KEEPALIVE=15s; CONGESTION=bbr; LOG_LEVEL=info
+  TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
+  DNS=; ALLOW_PRIVATE=false; MAX_CONNS=4096; KEEPALIVE=15s; CONGESTION=; LOG_LEVEL=info
   DIAL_TIMEOUT=5s; HANDSHAKE_TIMEOUT=10s; IDLE_TIMEOUT=120s; SHUTDOWN_TIMEOUT=20s
-  HALF_CLOSE_TIMEOUT=120s; UDP=true; UDP_IDLE_TIMEOUT=300s
+  HALF_CLOSE_TIMEOUT=120s; UDP=true; UDP_IDLE_TIMEOUT=300s; UDP_JITTER=8ms
   SEND_PACK=32768; SEND_TAIL=512; SEND_QUIET=4; MERGE_PACK=20480; MAX_QUEUE=4194304
 }
 
@@ -151,7 +150,7 @@ kind_of() {
     HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; UUID) echo uuid ;;
     NODE_NAME) echo name ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
     ECH) echo bit ;; DNS) echo dns ;; ALLOW_PRIVATE|UDP) echo bool ;; MAX_CONNS) echo int:1:1048576 ;;
-    KEEPALIVE|DIAL_TIMEOUT|HANDSHAKE_TIMEOUT|IDLE_TIMEOUT|SHUTDOWN_TIMEOUT|HALF_CLOSE_TIMEOUT|UDP_IDLE_TIMEOUT) echo dur ;;
+    KEEPALIVE|DIAL_TIMEOUT|HANDSHAKE_TIMEOUT|IDLE_TIMEOUT|SHUTDOWN_TIMEOUT|HALF_CLOSE_TIMEOUT|UDP_IDLE_TIMEOUT|UDP_JITTER) echo dur ;;
     CONGESTION) echo cc ;; LOG_LEVEL) echo level ;;
     SEND_PACK) echo int:1024:65533 ;; SEND_TAIL) echo int:0:65532 ;; SEND_QUIET) echo int:0:64 ;;
     MERGE_PACK) echo int:1024:65533 ;; MAX_QUEUE) echo int:65536:268435456 ;;
@@ -486,7 +485,7 @@ make_ech() {
 
 render_server_json() {
   local listen=$BIND dns= first=1 d ech_json=
-  if [ "$ECH" = 1 ]; then
+  if [ "$TLS_MODE" != plain ] && [ "$ECH" = 1 ]; then
     ech_json=$(cat "$CONF/ech_keys.json" 2>/dev/null) && [ -n "$ech_json" ] || { warn "读不到 ECH 密钥：$CONF/ech_keys.json"; return 1; }
   fi
   [[ "$listen" == *:* ]] && listen="[$listen]"
@@ -513,15 +512,20 @@ render_server_json() {
     echo "  \"half_close_timeout\": \"$HALF_CLOSE_TIMEOUT\","
     echo "  \"udp\": $UDP,"
     echo "  \"udp_idle_timeout\": \"$UDP_IDLE_TIMEOUT\","
+    echo "  \"udp_jitter\": \"$UDP_JITTER\","
     echo "  \"send_pack\": $SEND_PACK,"
     echo "  \"send_tail\": $SEND_TAIL,"
     echo "  \"send_quiet\": $SEND_QUIET,"
     echo "  \"merge_pack\": $MERGE_PACK,"
     echo "  \"max_queue\": $MAX_QUEUE,"
-    echo "  \"tls\": true,"
-    echo "  \"tls_cert\": \"$CONF/cert.pem\","
-    echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
-    if [ "$ECH" = 1 ]; then echo "  \"ech_keys\": $ech_json"; fi
+    if [ "$TLS_MODE" = plain ]; then
+      echo "  \"tls\": false"
+    else
+      echo "  \"tls\": true,"
+      echo "  \"tls_cert\": \"$CONF/cert.pem\","
+      echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
+      if [ "$ECH" = 1 ]; then echo "  \"ech_keys\": $ech_json"; fi
+    fi
     echo "}"
   } | write_file "$CONF/server.json" 640
 }
@@ -529,35 +533,30 @@ render_server_json() {
 # ---------------------------------------------------------------- 链接 ----
 
 link_for_host() {
-  local h=$1 sni=$SNI name=$NODE_NAME args=() mode=$2
+  local h=$1 sni=$SNI name=$NODE_NAME args=()
   local pubport=${PUBLIC_PORT:-$PORT}
   [ -n "$sni" ] || { [[ "$h" =~ ^[0-9.]+$ ]] || [[ "$h" == *:* ]] || sni=$h; }
   if [ -z "$sni" ] && [ "$ECH" = 1 ]; then sni=$ECH_PUBLIC; fi
   [ -n "$sni" ] && args+=(-sni "$sni")
   [ "$TLS_MODE" = own ] && args+=(-nopin)
-  case "$mode" in
-    enc) args+=(-transport nudp -security enc) ;;
-    *) args+=(-transport "$mode") ;;
-  esac
-  if [ "$(wc -w <<<"${HOSTS//,/ }")" -gt 1 ]; then name="$NODE_NAME $h $mode"; else name="$NODE_NAME $mode"; fi
+  if [ "$(wc -w <<<"${HOSTS//,/ }")" -gt 1 ]; then name="$NODE_NAME $h"; fi
   "$BIN" link -s "$CONF/server.json" -host "$h" -port "$pubport" ${args[@]+"${args[@]}"} -name "$name"
 }
 
 build_links() {
   [ -f "$CONF/server.json" ] || die "还没有配置，请先运行：nakisctl install"
-  local h out= modes=(tcp nudp enc)
+  local h out=
   : >"$CONF/links.txt.new"
   while IFS= read -r h; do
     [ -n "$h" ] || continue
-    for mode in "${modes[@]}"; do
-      out=$(link_for_host "$h" "$mode") || die "生成链接失败（地址 $h，模式 $mode）：$out"
-      echo "$out" >>"$CONF/links.txt.new"
-    done
+    out=$(link_for_host "$h") || die "生成链接失败（地址 $h）：$out"
+    echo "$out" >>"$CONF/links.txt.new"
   done < <(tr ',' '\n' <<<"$HOSTS")
   mv -f "$CONF/links.txt.new" "$CONF/links.txt"
   base64 <"$CONF/links.txt" | tr -d '\n' >"$CONF/sub.txt"
   chmod 600 "$CONF/links.txt" "$CONF/sub.txt"
 }
+
 show_links() {
   load_settings
   build_links
@@ -920,19 +919,11 @@ stop_pid() {
 }
 
 bg_stop() {
-  local pf cf pid child p a
+  local pf cf pid child
   pf=$(pid_file); cf="$STATE/server.child"
   pid=$(cat "$pf" 2>/dev/null); child=$(cat "$cf" 2>/dev/null)
   stop_pid "$pid" "$STATE/server.run" 16
   stop_pid "$child" "$BIN" 4
-  while read -r p a; do
-    [ "$p" = "$$" ] && continue
-    [ "$p" = "$PPID" ] && continue
-    case "$a" in
-      *"$STATE/server.run"*) stop_pid "$p" "$STATE/server.run" 8 ;;
-      *"$BIN server -c $CONF/server.json"*) stop_pid "$p" "$BIN" 4 ;;
-    esac
-  done < <(ps -eo pid=,args= 2>/dev/null)
   rm -f "$pf" "$cf"
 }
 
@@ -1077,7 +1068,7 @@ apply_config() {
       fi ;;
     own) sync_own_cert; touch "$CONF/.own" ;;
   esac
-  if [ "$ECH" = 1 ]; then
+  if [ "$TLS_MODE" != plain ] && [ "$ECH" = 1 ]; then
     if [ ! -f "$CONF/ech_keys.json" ] || [ "${FORCE_ECH:-0}" = 1 ] || [ "$(cat "$CONF/ech.public" 2>/dev/null)" != "$ECH_PUBLIC" ]; then
       make_ech; echo "$ECH_PUBLIC" >"$CONF/ech.public"
     fi
@@ -1106,28 +1097,29 @@ wizard() {
 
   choose TLS_MODE "传输加密方式：" \
     "self 自签证书（推荐，链接里自带证书指纹，无需域名）" \
-    "own 使用你自己的证书（域名 + 受信任证书，如 Let's Encrypt）"
+    "own 使用你自己的证书（域名 + 受信任证书，如 Let's Encrypt）" \
+    "plain 不加密（只建议内网 / 调试；明文协议可被识别）"
   if [ "$TLS_MODE" = own ]; then
     prompt CERT_SRC "证书文件路径（fullchain.pem）"
     prompt KEY_SRC "私钥文件路径"
   fi
-  prompt ECH "是否启用 ECH（0 = 不启用，1 = 启用；推荐 1，把真实 SNI 加密，外层只显示公共名字）"
-  if [ "$ECH" = 1 ]; then
-    prompt ECH_PUBLIC "ECH 外层 SNI（旁观者看到的名字）"
+  if [ "$TLS_MODE" != plain ]; then
+    prompt ECH "是否启用 ECH（0 = 不启用，1 = 启用；把真实 SNI 加密，外层只显示一个公共名字）"
+    if [ "$ECH" = 1 ]; then
+      prompt ECH_PUBLIC "ECH 外层 SNI（旁观者看到的名字）"
+    fi
+    prompt SNI "链接里的 sni（留空 = 域名地址用它自己，IP 地址不设）" opt
   fi
-  prompt SNI "链接里的 sni（留空 = 域名地址用它自己，IP 地址不设）" opt
   prompt PUBLIC_PORT "对外端口（和监听端口不同才填，比如做了端口转发；留空 = 同监听端口）" opt
 
   if interactive && [ "$ADVANCED" != 1 ]; then
     echo
-    echo "  建议不要直接使用默认值：按线路调整 DNS、拥塞控制、超时、合包和连接上限。"
-    if yesno "现在进入高级参数吗（监听地址、DNS、限制、超时、合包 / 整形、拥塞控制…）？" y; then ADVANCED=1; fi
+    if yesno "要自定义高级参数吗（监听地址、DNS、限制、超时、合包 / 整形、拥塞控制…）？" n; then ADVANCED=1; fi
   fi
   echo
   echo "${C_B}—— 高级参数 ——${C_0}"
   prompt BIND "监听地址（0.0.0.0 = 所有 IPv4；:: = 所有地址）" "" adv
-  echo "  高级参数建议：ECH=1、CONGESTION=bbr、DNS 填自己的 DoH；按实际线路调整。"
-  prompt DNS "解析目标域名用的 DoH 地址（https://…，逗号分隔，留空 = 系统 DNS）" opt adv
+  prompt DNS "解析目标域名用的 DNS 服务器（逗号分隔，留空 = 系统默认）" opt adv
   prompt ALLOW_PRIVATE "是否允许访问内网 / 本机地址（true 有风险：别人可借你的服务器探测内网）" "" adv
   prompt MAX_CONNS "同时最多多少条隧道连接" "" adv
   prompt CONGESTION "拥塞控制算法（如 bbr，留空 = 系统默认）" opt adv
@@ -1138,8 +1130,9 @@ wizard() {
   prompt IDLE_TIMEOUT "空闲超时" "" adv
   prompt SHUTDOWN_TIMEOUT "停止服务时等待现有连接收尾的最长时间" "" adv
   prompt HALF_CLOSE_TIMEOUT "半关闭（一端已发完）后，另一个方向最多空闲多久就收尾" "" adv
-  prompt UDP "是否承载 UDP（语音通话 / QUIC / 游戏等，走 NUDP；false = 只跑 TCP）" "" adv
+  prompt UDP "是否承载 UDP（语音通话 / QUIC / 游戏等，走 UoT；false = 只跑 TCP）" "" adv
   prompt UDP_IDLE_TIMEOUT "UDP 关联多久没有任何数据就回收" "" adv
+  prompt UDP_JITTER "UDP 回程的时序扰动上限（如 8ms；0s = 不扰动）" "" adv
   prompt SEND_PACK "下行合包上限（字节）" "" adv
   prompt SEND_TAIL "合包尾部残余（字节）" "" adv
   prompt SEND_QUIET "合包安静延长轮数" "" adv

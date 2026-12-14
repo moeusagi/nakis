@@ -1,4 +1,4 @@
-package protocol
+package main
 
 import (
 	"math"
@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const PersonaFill = 2 * time.Millisecond
+const personaFill = 2 * time.Millisecond
 
 const (
 	lifeBytesLo = 8 << 20
@@ -22,9 +22,9 @@ var tlsPorts = map[string]bool{
 	"993": true, "995": true, "5223": true, "8443": true,
 }
 
-func TLSLike(port string) bool { return tlsPorts[port] }
+func tlsLike(port string) bool { return tlsPorts[port] }
 
-func PersonaPlan(up, inner bool, need int) []Range {
+func personaPlan(up, inner bool, need int) []Range {
 	count := 2 + rand.IntN(3)
 	lo, hi := 60.0, 1400.0
 	if up {
@@ -57,13 +57,13 @@ func PersonaPlan(up, inner bool, need int) []Range {
 	return plan
 }
 
-type Life struct {
+type lifespan struct {
 	uses  int
 	bytes int64
 }
 
-func NewLife(maxUses int) Life {
-	l := Life{bytes: int64(logUniform(lifeBytesLo, lifeBytesHi))}
+func newLife(maxUses int) lifespan {
+	l := lifespan{bytes: int64(logUniform(lifeBytesLo, lifeBytesHi))}
 	if maxUses > 0 {
 		lowest := (maxUses + 1) / 2
 		l.uses = lowest + rand.IntN(maxUses-lowest+1)
@@ -71,8 +71,8 @@ func NewLife(maxUses int) Life {
 	return l
 }
 
-func (l Life) Drawn() bool { return l.bytes > 0 }
+func (l lifespan) drawn() bool { return l.bytes > 0 }
 
-func (l Life) Spent(uses int, moved int64) bool {
+func (l lifespan) spent(uses int, moved int64) bool {
 	return (l.uses > 0 && uses >= l.uses) || (l.bytes > 0 && moved >= l.bytes)
 }

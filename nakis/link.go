@@ -1,9 +1,6 @@
-package link
+package main
 
 import (
-	"github.com/n-yarvex/nakis/internal/config"
-	"github.com/n-yarvex/nakis/internal/protocol"
-	"github.com/n-yarvex/nakis/internal/secure"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -20,15 +17,15 @@ import (
 
 const (
 	linkScheme  = "nakis://"
-	linkVersion = 2
+	linkVersion = 1
 )
 
 type Node struct {
 	Name   string
-	Config config.ClientConfig
+	Config ClientConfig
 }
 
-var linkKeys = []string{"v", "tr", "sec", "path", "host", "tls", "sni", "pin", "ech", "alt", "shape", "race", "pool", "uses", "age", "ka", "cc", "pack", "tail", "quiet", "wait", "mw", "mx", "mb", "md", "ma", "mg", "mk", "mp", "ms", "mt", "mr"}
+var linkKeys = []string{"v", "tls", "sni", "pin", "insecure", "ech", "alt", "shape", "race", "pool", "uses", "age", "ka", "cc", "pack", "tail", "quiet", "wait"}
 
 func escapeValue(s string) string {
 	s = url.QueryEscape(s)
@@ -70,46 +67,37 @@ func decodeB64(s string) ([]byte, error) {
 	return base64.RawStdEncoding.DecodeString(s)
 }
 
-func FormatLink(c config.ClientConfig, name string) (string, error) {
-	list, err := config.NormServers(c.Server)
+func FormatLink(c ClientConfig, name string) (string, error) {
+	list, err := normServers(c.Server)
 	if err != nil {
 		return "", err
 	}
 	servers := strings.Split(list, ",")
 	sni := ""
 	if c.SNI != "" {
-		if sni, err = config.NormHost(c.SNI); err != nil {
+		if sni, err = normHost(c.SNI); err != nil {
 			return "", fmt.Errorf("sni: %w", err)
 		}
 	}
-	id, err := protocol.ParseUUID(c.UUID)
+	id, err := ParseUUID(c.UUID)
 	if err != nil {
 		return "", fmt.Errorf("uuid: %w", err)
 	}
-	def := config.DefaultClient()
+	def := DefaultClient()
 	q := map[string]string{}
-	if c.Transport != def.Transport {
-		q["tr"] = c.Transport
-	}
-	if c.Security != def.Security {
-		q["sec"] = c.Security
-	}
-	if c.WS.Path != def.WS.Path {
-		q["path"] = c.WS.Path
-	}
-	if c.WS.Host != "" {
-		q["host"] = c.WS.Host
-	}
-	if !c.TLS && (c.Security != config.SecEnc || c.Transport == config.TransWS) {
-		q["tls"] = "0"
-	} else if c.TLS {
+	if !c.TLS {
+		return "", errors.New("plaintext mode is gone")
+	} else {
+		if c.AllowInsecure {
+			q["insecure"] = "1"
+		}
 		if sni != "" {
 			q["sni"] = sni
 		}
 		if len(c.TLSPins) > 0 {
 			pins := make([]string, len(c.TLSPins))
 			for i, p := range c.TLSPins {
-				if pins[i], err = secure.NormalizePin(p); err != nil {
+				if pins[i], err = normalizePin(p); err != nil {
 					return "", err
 				}
 			}
@@ -142,7 +130,7 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	if c.PoolLo != def.PoolLo || c.PoolHi != def.PoolHi {
 		q["pool"] = fmt.Sprintf("%d-%d", c.PoolLo, c.PoolHi)
 	}
-	dur := func(key string, v, d config.Span) {
+	dur := func(key string, v, d Span) {
 		if v != 0 && v != d {
 			q[key] = v.D().String()
 		}
@@ -153,17 +141,6 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	if c.Congestion != "" {
 		q["cc"] = c.Congestion
 	}
-	num("mw", c.Mux.Window, def.Mux.Window)
-	num("mx", c.Mux.MaxWindow, def.Mux.MaxWindow)
-	num("mb", c.Mux.Batch, def.Mux.Batch)
-	num("md", c.Mux.DgramQueue, def.Mux.DgramQueue)
-	num("ma", c.Mux.AcceptBacklog, def.Mux.AcceptBacklog)
-	num("mg", c.Mux.DgramBacklog, def.Mux.DgramBacklog)
-	dur("mk", c.Mux.Keepalive, def.Mux.Keepalive)
-	dur("mp", c.Mux.ProbeAfter, def.Mux.ProbeAfter)
-	dur("ms", c.Mux.SilentPing, def.Mux.SilentPing)
-	dur("mt", c.Mux.PongTimeout, def.Mux.PongTimeout)
-	dur("mr", c.Mux.RetireAfter, def.Mux.RetireAfter)
 
 	var b strings.Builder
 	b.WriteString(linkScheme)
@@ -200,7 +177,7 @@ func ParseLink(link string) (Node, error) {
 	if u.User == nil || u.User.Username() == "" {
 		return n, errors.New("link has no uuid before the @")
 	}
-	if _, err := protocol.ParseUUID(u.User.Username()); err != nil {
+	if _, err := ParseUUID(u.User.Username()); err != nil {
 		return n, fmt.Errorf("uuid: %w", err)
 	}
 	if u.Hostname() == "" || u.Port() == "" {
@@ -223,44 +200,30 @@ func ParseLink(link string) (Node, error) {
 		}
 	}
 
-	c := config.DefaultClient()
+	c := DefaultClient()
 	c.UUID = u.User.Username()
-	if tr := q.Get("tr"); tr != "" {
-		c.Transport = strings.ToLower(tr)
-	}
-	if sec := q.Get("sec"); sec != "" {
-		c.Security = strings.ToLower(sec)
-		if c.Security == config.SecEnc {
-			c.TLS = false
-		}
-	}
-	if tls := q.Get("tls"); tls != "" {
-		c.TLS = tls == "1"
-	}
-	if path := q.Get("path"); path != "" {
-		c.WS.Path = path
-	}
-	if host := q.Get("host"); host != "" {
-		c.WS.Host = host
-	}
 	c.Server = net.JoinHostPort(u.Hostname(), u.Port())
 	if alt := q.Get("alt"); alt != "" {
 		c.Server += "," + alt
 	}
-	if c.Server, err = config.NormServers(c.Server); err != nil {
+	if c.Server, err = normServers(c.Server); err != nil {
 		return n, err
 	}
 	if q.Get("tls") == "0" {
-		c.TLS = false
+		return n, errors.New("plaintext link is no longer accepted")
+	}
+	c.TLS = true
+	if q.Get("insecure") == "1" {
+		c.AllowInsecure = true
 	}
 	if s := q.Get("sni"); s != "" {
-		if c.SNI, err = config.NormHost(s); err != nil {
+		if c.SNI, err = normHost(s); err != nil {
 			return n, fmt.Errorf("sni: %w", err)
 		}
 	}
 	if p := q.Get("pin"); p != "" {
 		for _, item := range strings.Split(p, ",") {
-			norm, err := secure.NormalizePin(item)
+			norm, err := normalizePin(item)
 			if err != nil {
 				return n, err
 			}
@@ -289,24 +252,20 @@ func ParseLink(link string) (Node, error) {
 		}
 		return nil
 	}
-	durOf := func(key string, dst *config.Span) error {
+	durOf := func(key string, dst *Span) error {
 		if v := q.Get(key); v != "" {
 			d, err := time.ParseDuration(v)
 			if err != nil {
 				return fmt.Errorf("%s=%q is not a duration", key, v)
 			}
-			*dst = config.Span(d)
+			*dst = Span(d)
 		}
 		return nil
 	}
 	for _, step := range []error{
 		intOf("race", &c.RaceCount), intOf("uses", &c.PoolMaxUses), intOf("pack", &c.SendPack),
 		intOf("tail", &c.SendTail), intOf("quiet", &c.SendQuiet),
-		intOf("mw", &c.Mux.Window), intOf("mx", &c.Mux.MaxWindow), intOf("mb", &c.Mux.Batch),
-		intOf("md", &c.Mux.DgramQueue), intOf("ma", &c.Mux.AcceptBacklog), intOf("mg", &c.Mux.DgramBacklog),
 		durOf("age", &c.PoolMaxAge), durOf("ka", &c.Keepalive), durOf("wait", &c.ShapeWait),
-		durOf("mk", &c.Mux.Keepalive), durOf("mp", &c.Mux.ProbeAfter), durOf("ms", &c.Mux.SilentPing),
-		durOf("mt", &c.Mux.PongTimeout), durOf("mr", &c.Mux.RetireAfter),
 	} {
 		if step != nil {
 			return n, step
@@ -360,8 +319,8 @@ func EncodeSubscription(links []string) string {
 	return base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n") + "\n"))
 }
 
-func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.ClientConfig, error) {
-	c := config.DefaultClient()
+func LinkFromServer(s ServerConfig, host, sni string, port int) (ClientConfig, error) {
+	c := DefaultClient()
 	c.UUID = s.UUID
 	if port == 0 {
 		_, p, err := net.SplitHostPort(s.Listen)
@@ -374,9 +333,6 @@ func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.C
 	}
 	c.Server = net.JoinHostPort(host, strconv.Itoa(port))
 	c.TLS = s.TLS
-	if s.WS.Path != "" {
-		c.WS.Path = s.WS.Path
-	}
 	if !s.TLS {
 		return c, c.Tidy()
 	}
@@ -394,7 +350,7 @@ func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.C
 		if err != nil {
 			return c, err
 		}
-		c.TLSPins = []string{secure.PinOf(cert)}
+		c.TLSPins = []string{PinOf(cert)}
 	}
 	if len(s.ECHKeys) > 0 {
 		conf, err := base64.StdEncoding.DecodeString(s.ECHKeys[0].Config)

@@ -1,7 +1,6 @@
-package secure
+package main
 
 import (
-	"github.com/n-yarvex/nakis/internal/config"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -23,15 +22,22 @@ import (
 )
 
 type ClientOptions struct {
-	ServerName string
-	Pins       []string
-	ECHConfig  string
+	ServerName    string
+	Pins          []string
+	ECHConfig     string
+	AllowInsecure bool
+}
+
+type ECHKey struct {
+	Config string `json:"config"`
+	Key    string `json:"key"`
+	Retry  bool   `json:"retry"`
 }
 
 type ServerOptions struct {
 	CertFile string
 	KeyFile  string
-	ECHKeys  []config.ECHKey
+	ECHKeys  []ECHKey
 }
 
 func PinOf(cert *x509.Certificate) string {
@@ -39,7 +45,7 @@ func PinOf(cert *x509.Certificate) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func NormalizePin(p string) (string, error) {
+func normalizePin(p string) (string, error) {
 	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
 	if raw, err := hex.DecodeString(p); err != nil || len(raw) != sha256.Size {
 		return "", fmt.Errorf("pin %q is not a sha256 hex digest", p)
@@ -68,14 +74,18 @@ func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 	}
 
 	if len(o.Pins) == 0 {
+		if o.AllowInsecure {
+			cfg.InsecureSkipVerify = true
+			return cfg, nil
+		}
 		if o.ServerName == "" {
-			return nil, errors.New("tls needs sni or tls_pins")
+			return nil, errors.New("tls needs sni, tls_pins or allow_insecure")
 		}
 		return cfg, nil
 	}
 	pins := make(map[string]struct{}, len(o.Pins))
 	for _, p := range o.Pins {
-		n, err := NormalizePin(p)
+		n, err := normalizePin(p)
 		if err != nil {
 			return nil, err
 		}
