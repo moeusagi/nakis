@@ -63,7 +63,6 @@ type ClientConfig struct {
 	ShapeUp          [][2]int `json:"shape_up"`
 	ShapeWait        Span     `json:"shape_wait"`
 	HalfCloseTimeout Span     `json:"half_close_timeout"`
-	UDPJitter        Span     `json:"udp_jitter"`
 	TLS              bool     `json:"tls"`
 	AllowInsecure    bool     `json:"allow_insecure"`
 	SNI              string   `json:"sni"`
@@ -84,7 +83,6 @@ type ServerConfig struct {
 	HalfCloseTimeout Span     `json:"half_close_timeout"`
 	UDP              bool     `json:"udp"`
 	UDPIdleTimeout   Span     `json:"udp_idle_timeout"`
-	UDPJitter        Span     `json:"udp_jitter"`
 	Congestion       string   `json:"congestion"`
 	SendPack         int      `json:"send_pack"`
 	SendTail         int      `json:"send_tail"`
@@ -118,7 +116,6 @@ func DefaultClient() ClientConfig {
 		SendQuiet:        4,
 		ShapeWait:        Span(20 * time.Millisecond),
 		HalfCloseTimeout: Span(120 * time.Second),
-		UDPJitter:        0,
 		TLS:              true,
 	}
 }
@@ -133,7 +130,6 @@ func DefaultServer() ServerConfig {
 		HalfCloseTimeout: Span(120 * time.Second),
 		UDP:              true,
 		UDPIdleTimeout:   Span(300 * time.Second),
-		UDPJitter:        0,
 		Keepalive:        Span(15 * time.Second),
 		LogLevel:         "info",
 		MaxConns:         4096,
@@ -313,14 +309,7 @@ func (c *ClientConfig) Tidy() error {
 	positive(&c.Keepalive, 15*time.Second)
 	positive(&c.ShapeWait, 20*time.Millisecond)
 	positive(&c.HalfCloseTimeout, 120*time.Second)
-	c.UDPJitter = 0
 	return nil
-}
-
-const jitterCap = 200 * time.Millisecond
-
-func jitterSpan(s Span) Span {
-	return Span(min(max(s.D(), 0), jitterCap))
 }
 
 func checkShape(plan [][2]int) error {
@@ -363,7 +352,6 @@ func (s *ServerConfig) Tidy() error {
 	positive(&s.ShutdownTimeout, 20*time.Second)
 	positive(&s.HalfCloseTimeout, 120*time.Second)
 	positive(&s.UDPIdleTimeout, 300*time.Second)
-	s.UDPJitter = 0
 	positive(&s.Keepalive, 15*time.Second)
 	s.MaxConns = clamp(s.MaxConns, 1, 1<<20)
 	return nil

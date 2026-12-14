@@ -485,7 +485,7 @@ make_ech() {
 
 render_server_json() {
   local listen=$BIND dns= first=1 d ech_json=
-  if [ "$TLS_MODE" != plain ] && [ "$ECH" = 1 ]; then
+  if [ "$ECH" = 1 ]; then
     ech_json=$(cat "$CONF/ech_keys.json" 2>/dev/null) && [ -n "$ech_json" ] || { warn "读不到 ECH 密钥：$CONF/ech_keys.json"; return 1; }
   fi
   [[ "$listen" == *:* ]] && listen="[$listen]"
@@ -517,14 +517,10 @@ render_server_json() {
     echo "  \"send_quiet\": $SEND_QUIET,"
     echo "  \"merge_pack\": $MERGE_PACK,"
     echo "  \"max_queue\": $MAX_QUEUE,"
-    if [ "$TLS_MODE" = plain ]; then
-      echo "  \"tls\": false"
-    else
-      echo "  \"tls\": true,"
-      echo "  \"tls_cert\": \"$CONF/cert.pem\","
-      echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
-      if [ "$ECH" = 1 ]; then echo "  \"ech_keys\": $ech_json"; fi
-    fi
+    echo "  \"tls\": true,"
+    echo "  \"tls_cert\": \"$CONF/cert.pem\","
+    echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
+    if [ "$ECH" = 1 ]; then echo "  \"ech_keys\": $ech_json"; fi
     echo "}"
   } | write_file "$CONF/server.json" 640
 }
@@ -1067,7 +1063,7 @@ apply_config() {
       fi ;;
     own) sync_own_cert; touch "$CONF/.own" ;;
   esac
-  if [ "$TLS_MODE" != plain ] && [ "$ECH" = 1 ]; then
+  if [ "$ECH" = 1 ]; then
     if [ ! -f "$CONF/ech_keys.json" ] || [ "${FORCE_ECH:-0}" = 1 ] || [ "$(cat "$CONF/ech.public" 2>/dev/null)" != "$ECH_PUBLIC" ]; then
       make_ech; echo "$ECH_PUBLIC" >"$CONF/ech.public"
     fi
@@ -1101,13 +1097,11 @@ wizard() {
     prompt CERT_SRC "证书文件路径（fullchain.pem）"
     prompt KEY_SRC "私钥文件路径"
   fi
-  if [ "$TLS_MODE" != plain ]; then
-    prompt ECH "是否启用 ECH（0 = 不启用，1 = 启用；把真实 SNI 加密，外层只显示一个公共名字）"
-    if [ "$ECH" = 1 ]; then
-      prompt ECH_PUBLIC "ECH 外层 SNI（旁观者看到的名字）"
-    fi
-    prompt SNI "链接里的 sni（留空 = 域名地址用它自己，IP 地址不设）" opt
+  prompt ECH "是否启用 ECH（0 = 不启用，1 = 启用；把真实 SNI 加密，外层只显示一个公共名字）"
+  if [ "$ECH" = 1 ]; then
+    prompt ECH_PUBLIC "ECH 外层 SNI（旁观者看到的名字）"
   fi
+  prompt SNI "链接里的 sni（留空 = 域名地址用它自己，IP 地址不设）" opt
   prompt PUBLIC_PORT "对外端口（和监听端口不同才填，比如做了端口转发；留空 = 同监听端口）" opt
 
   if interactive && [ "$ADVANCED" != 1 ]; then

@@ -313,7 +313,7 @@ func (l *Lair) uot(ctx context.Context, mc *Tunnel) bool {
 		rev:   map[netip.Addr]string{},
 	}
 	s.last.Store(time.Now().UnixNano())
-	s.mux = newJitterMux(l.cfg.UDPJitter.D(), func(b []byte) error { return mc.Send(nil, b) })
+	s.mux = newJitterMux(0, func(b []byte) error { return mc.Send(nil, b) })
 	return s.run(ctx)
 }
 
@@ -586,7 +586,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	if ip, perr := netip.ParseAddr(req.host); perr == nil && !ip.IsUnspecified() {
 		a.want = req.port
 	}
-	a.mux = newJitterMux(k.cfg.UDPJitter.D(), func(b []byte) error {
+	a.mux = newJitterMux(0, func(b []byte) error {
 		err := pc.mc.Send(nil, b)
 		if err != nil {
 			pc.broken.Store(true)
