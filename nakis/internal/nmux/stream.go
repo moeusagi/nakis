@@ -16,21 +16,22 @@ type Stream struct {
 	kind byte
 	addr []byte
 
-	mu      sync.Mutex
-	buf     []byte
-	off     int
-	unacked int
-	window  int
-	epoch   time.Time
-	credit  int
-	out     []byte
-	taken   int
-	rerr    error
-	werr    error
-	finSent bool
-	finRecv bool
-	closed  bool
-	dgrams  [][]byte
+	mu        sync.Mutex
+	buf       []byte
+	off       int
+	unacked   int
+	window    int
+	epoch     time.Time
+	credit    int
+	out       []byte
+	taken     int
+	rerr      error
+	werr      error
+	finSent   bool
+	halfTimer *time.Timer
+	finRecv   bool
+	closed    bool
+	dgrams    [][]byte
 
 	readable, writable chan struct{}
 	rdl, wdl           deadline
@@ -143,6 +144,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 		}
 		if len(st.out) == 0 || err != nil {
 			n := st.taken
+			if st.halfTimer != nil {
+				st.halfTimer.Stop()
+				st.halfTimer = nil
+			}
 			st.out = nil
 			st.mu.Unlock()
 			if n == len(p) {
@@ -181,6 +186,9 @@ func (st *Stream) CloseWrite() error {
 	}
 	st.werr, st.finSent = errWriteClosed, true
 	done := st.finRecv
+	if !done {
+		st.halfTimer = time.AfterFunc(st.sess.halfClose, func() { _ = st.Close() })
+	}
 	st.mu.Unlock()
 	st.sess.control(frameFin, st.id, nil, nil)
 	if done {
@@ -217,6 +225,10 @@ func (st *Stream) end(err error) {
 	if st.werr == nil {
 		st.werr = err
 	}
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
 	st.out = nil
 	notify(st.readable)
 	notify(st.writable)
@@ -243,6 +255,10 @@ func (st *Stream) receive(p []byte) error {
 func (st *Stream) receiveFin() {
 	st.mu.Lock()
 	st.finRecv = true
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
 	if st.rerr == nil {
 		st.rerr = io.EOF
 	}
@@ -266,6 +282,10 @@ func (st *Stream) addCredit(n int) {
 
 func (st *Stream) abort() {
 	st.mu.Lock()
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
 	st.end(ErrReset)
 	st.mu.Unlock()
 	st.sess.remove(st.id)
@@ -338,6 +358,10 @@ func (st *Stream) Abort() error {
 		return nil
 	}
 	st.closed = true
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
 	st.end(ErrReset)
 	st.buf, st.dgrams = nil, nil
 	st.mu.Unlock()

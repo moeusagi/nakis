@@ -70,7 +70,11 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	if l.resolver != nil {
 		lookup = l.resolver.LookupIPAddr
 	}
-	l.names = resolver.NewNames(60*time.Second, lookup)
+	var ttlLookup resolver.LookupTTLFunc
+	if l.resolver != nil {
+		ttlLookup = l.resolver.LookupTTL
+	}
+	l.names = resolver.NewNamesWithTTL(60*time.Second, lookup, ttlLookup)
 	l.muxOpts = serverMuxOptions(cfg)
 	for _, addr := range cfg.DNS {
 		logger.Info("looking up targets through " + addr)
@@ -345,8 +349,8 @@ func (l *Lair) handleDatagram(ctx context.Context, st *nmux.Stream) {
 	}
 	defer pc.Close()
 	var mu sync.Mutex
-	sent := map[netip.Addr]struct{}{}
-	note := func(ip netip.Addr) {
+	sent := map[netip.AddrPort]struct{}{}
+	note := func(ap netip.AddrPort) {
 		mu.Lock()
 		if len(sent) >= udpDestCap {
 			for k := range sent {
@@ -354,12 +358,12 @@ func (l *Lair) handleDatagram(ctx context.Context, st *nmux.Stream) {
 				break
 			}
 		}
-		sent[ip] = struct{}{}
+		sent[ap] = struct{}{}
 		mu.Unlock()
 	}
-	allowed := func(ip netip.Addr) bool {
+	allowed := func(ap netip.AddrPort) bool {
 		mu.Lock()
-		_, ok := sent[ip]
+		_, ok := sent[ap]
 		mu.Unlock()
 		return ok
 	}
@@ -378,11 +382,15 @@ func (l *Lair) handleDatagram(ctx context.Context, st *nmux.Stream) {
 			}
 			ap := ua.AddrPort()
 			ip := ap.Addr().WithZone("").Unmap()
-			if !allowed(ip) {
+			ap = netip.AddrPortFrom(ip, ap.Port())
+			if !allowed(ap) {
 				continue
 			}
 			d, err := protocol.EncodeDatagram(ip.String(), ap.Port(), buf[:n])
 			if err != nil {
+				continue
+			}
+			if len(d) > nmux.MaxDatagram {
 				continue
 			}
 			if err := st.WriteDatagram(d); err != nil {
@@ -416,7 +424,7 @@ func (l *Lair) handleDatagram(ctx context.Context, st *nmux.Stream) {
 		if _, err := pc.WriteTo(data, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))); err != nil {
 			continue
 		}
-		note(ip)
+		note(netip.AddrPortFrom(ip, port))
 	}
 }
 

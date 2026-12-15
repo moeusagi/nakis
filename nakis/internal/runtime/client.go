@@ -698,7 +698,9 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	}
 	var peer atomic.Pointer[net.UDPAddr]
 	var idleTimeout atomic.Int64
+	var active atomic.Int64
 	idleTimeout.Store(int64(udpTimeout))
+	active.Store(time.Now().UnixNano())
 	var wantPort uint16
 	if ip, err := netip.ParseAddr(req.host); err == nil && !ip.IsUnspecified() {
 		wantPort = req.port
@@ -734,7 +736,11 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 			if err != nil {
 				continue
 			}
+			active.Store(time.Now().UnixNano())
 			idleTimeout.Store(int64(udpIdle(time.Duration(idleTimeout.Load()), int(port))))
+			if len(d) > nmux.MaxDatagram {
+				continue
+			}
 			if err := st.WriteDatagram(d); err != nil {
 				return
 			}
@@ -744,12 +750,17 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	go func() {
 		defer close(downDone)
 		for {
-			_ = st.SetReadDeadline(time.Now().Add(time.Duration(idleTimeout.Load())))
+			timeout := time.Duration(idleTimeout.Load())
+			_ = st.SetReadDeadline(time.Unix(0, active.Load()).Add(timeout))
 			p, err := st.ReadDatagram()
 			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, active.Load())) < time.Duration(idleTimeout.Load()) {
+					continue
+				}
 				k.pingHint(err)
 				return
 			}
+			active.Store(time.Now().UnixNano())
 			to := peer.Load()
 			if to == nil {
 				continue

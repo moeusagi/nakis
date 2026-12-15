@@ -28,12 +28,13 @@ const (
 )
 
 type Options struct {
-	Pacer       scheduler.Options
-	RawPacer    bool
-	TickMin     time.Duration
-	ProbeAfter  time.Duration
-	SilentPing  time.Duration
-	PongTimeout time.Duration
+	Pacer            scheduler.Options
+	RawPacer         bool
+	TickMin          time.Duration
+	ProbeAfter       time.Duration
+	SilentPing       time.Duration
+	PongTimeout      time.Duration
+	HalfCloseTimeout time.Duration
 }
 
 type Session struct {
@@ -65,6 +66,7 @@ type Session struct {
 	probeAfter  time.Duration
 	silentPing  time.Duration
 	pongTimeout time.Duration
+	halfClose   time.Duration
 	draining    atomic.Bool
 }
 
@@ -97,6 +99,7 @@ func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Sessio
 		probeAfter:  defaultDur(o.ProbeAfter, probeAfter),
 		silentPing:  defaultDur(o.SilentPing, silentPing),
 		pongTimeout: defaultDur(o.PongTimeout, pongTimeout),
+		halfClose:   defaultDur(o.HalfCloseTimeout, 2*time.Minute),
 	}
 	if !client {
 		s.nextID = 2
