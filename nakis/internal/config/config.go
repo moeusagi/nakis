@@ -303,6 +303,9 @@ func (c *ClientConfig) Tidy() error {
 	if _, err := ParseLevel(c.LogLevel); err != nil {
 		return err
 	}
+	if err := checkShape(c.ShapeUp); err != nil {
+		return err
+	}
 	c.RaceCount = clamp(c.RaceCount, 2, 12)
 	c.PoolLo = clamp(c.PoolLo, 1, 1024)
 	c.PoolHi = clamp(c.PoolHi, c.PoolLo+1, 4096)
@@ -330,6 +333,9 @@ func (s *ServerConfig) Tidy() error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if _, err := ParseLevel(s.LogLevel); err != nil {
+		return err
+	}
+	if err := checkShape(s.ShapeUp); err != nil {
 		return err
 	}
 	if s.TLS && (s.TLSCert == "" || s.TLSKey == "") {
@@ -370,3 +376,15 @@ func ParseLevel(name string) (slog.Level, error) {
 func NormServers(list string) (string, error) { return normServers(list) }
 func NormHost(h string) (string, error)       { return normHost(h) }
 func NormServer(s string) (string, error)     { return normServer(s) }
+
+func checkShape(plan [][2]int) error {
+	if len(plan) > 8 {
+		return errors.New("shape_up has too many ranges")
+	}
+	for i, r := range plan {
+		if r[0] < 1 || r[1] < r[0] || r[1] > 16382 {
+			return fmt.Errorf("shape_up[%d]: bad range", i)
+		}
+	}
+	return nil
+}

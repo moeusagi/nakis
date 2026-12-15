@@ -92,6 +92,24 @@ func (p *furPool) add(c *carrier) {
 		_ = c.sess.Close()
 		return
 	}
+	dead := p.all[:0]
+	for _, old := range p.all {
+		if old.alive() {
+			dead = append(dead, old)
+		} else {
+			_ = old.sess.Close()
+		}
+	}
+	p.all = dead
+	if len(p.all) >= p.maxCarriers {
+		for i, old := range p.all {
+			if old.sess.NumStreams() == 0 {
+				p.all = append(p.all[:i], p.all[i+1:]...)
+				_ = old.sess.Close()
+				break
+			}
+		}
+	}
 	p.all = append(p.all, c)
 	onAdd := p.onAdd
 	p.mu.Unlock()
@@ -106,7 +124,7 @@ func (p *furPool) pick() *carrier {
 	var best *carrier
 	var bestWait time.Duration
 	for _, c := range p.all {
-		if !c.alive() {
+		if !c.alive() || c.sess.Draining() {
 			continue
 		}
 		n := c.sess.NumStreams()
@@ -124,7 +142,6 @@ func (p *furPool) pick() *carrier {
 	}
 	return best
 }
-
 func (p *furPool) drop(c *carrier) {
 	p.mu.Lock()
 	for i, x := range p.all {

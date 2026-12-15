@@ -10,9 +10,6 @@ import (
 	"time"
 )
 
-// Stream is one multiplexed stream; it implements net.Conn. A datagram
-// stream carries whole datagrams via ReadDatagram and WriteDatagram
-// instead.
 type Stream struct {
 	sess *Session
 	id   uint32
@@ -20,27 +17,27 @@ type Stream struct {
 	addr []byte
 
 	mu      sync.Mutex
-	buf     []byte // received bytes; buf[off:] are unread
+	buf     []byte
 	off     int
-	unacked int       // bytes read since the last window update
-	window  int       // receive window
-	epoch   time.Time // start of the current window-tuning epoch
-	credit  int       // bytes the peer allows us to send
-	out     []byte    // the pending Write's bytes not yet framed
-	taken   int       // bytes of the pending Write framed so far
-	rerr    error     // why reading ended: io.EOF, a reset, a close
-	werr    error     // why writing ended
+	unacked int
+	window  int
+	epoch   time.Time
+	credit  int
+	out     []byte
+	taken   int
+	rerr    error
+	werr    error
 	finSent bool
 	finRecv bool
 	closed  bool
 	dgrams  [][]byte
 
-	readable, writable chan struct{} // capacity 1: "something changed"
+	readable, writable chan struct{}
 	rdl, wdl           deadline
 
-	wlock  sync.Mutex // one Write at a time
-	queued bool       // in the session's ready list; guarded by sess.wmu
-	next   *Stream    // next in that list; guarded by sess.wmu
+	wlock  sync.Mutex
+	queued bool
+	next   *Stream
 }
 
 var errWriteClosed = errors.New("mux: write after CloseWrite")
@@ -53,7 +50,6 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	}
 }
 
-// Kind and Addr are what the peer passed to Open.
 func (st *Stream) Kind() byte   { return st.kind }
 func (st *Stream) Addr() []byte { return st.addr }
 
@@ -85,7 +81,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 				st.off = 0
 				st.buf = st.buf[:0]
 				if cap(st.buf) > initialWindow {
-					st.buf = nil // a drained, oversized buffer is not kept
+					st.buf = nil
 				}
 			}
 			inc := st.consumed(n)
@@ -106,11 +102,6 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 }
 
-// consumed records n bytes read and returns the window increment due, if
-// any. The window doubles when the reader drains it faster than one window
-// per two round trips, the sign that the window, not the reader, limits
-// throughput. Slow readers never grow it, so a stalled stream holds at
-// most its current window and cannot hurt the others.
 func (st *Stream) consumed(n int) int {
 	if st.unacked += n; st.unacked < st.window/4 {
 		return 0
@@ -127,8 +118,6 @@ func (st *Stream) consumed(n int) int {
 	return inc
 }
 
-// Write hands p to the session's writer and returns once all of it is
-// framed, so p is copied once, straight into the outgoing batch.
 func (st *Stream) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -154,7 +143,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 		}
 		if len(st.out) == 0 || err != nil {
 			n := st.taken
-			st.out = nil // withdrawn, if the writer has not taken it all
+			st.out = nil
 			st.mu.Unlock()
 			if n == len(p) {
 				err = nil
@@ -165,8 +154,6 @@ func (st *Stream) Write(p []byte) (int, error) {
 	}
 }
 
-// take appends the stream's next data frame to b, for the writer, and
-// reports whether the stream has more to send right away.
 func (st *Stream) take(b []byte, frame int) ([]byte, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -186,7 +173,6 @@ func (st *Stream) take(b []byte, frame int) ([]byte, bool) {
 	return b, st.credit > 0
 }
 
-// CloseWrite sends end-of-stream; the stream stays readable.
 func (st *Stream) CloseWrite() error {
 	st.mu.Lock()
 	if st.werr != nil {
@@ -198,13 +184,11 @@ func (st *Stream) CloseWrite() error {
 	st.mu.Unlock()
 	st.sess.control(frameFin, st.id, nil, nil)
 	if done {
-		st.sess.remove(st.id) // after the fin is queued: see Session.end
+		st.sess.remove(st.id)
 	}
 	return nil
 }
 
-// Close ends the stream. If the peer had finished writing, the close is
-// graceful; otherwise the stream is reset so the peer stops sending.
 func (st *Stream) Close() error {
 	st.mu.Lock()
 	if st.closed {
@@ -222,11 +206,10 @@ func (st *Stream) Close() error {
 	case !finSent:
 		st.sess.control(frameFin, st.id, nil, nil)
 	}
-	st.sess.remove(st.id) // after the last frame is queued: see Session.end
+	st.sess.remove(st.id)
 	return nil
 }
 
-// end records why the stream ended, keeping earlier reasons; mu is held.
 func (st *Stream) end(err error) {
 	if st.rerr == nil {
 		st.rerr = err
@@ -234,17 +217,16 @@ func (st *Stream) end(err error) {
 	if st.werr == nil {
 		st.werr = err
 	}
-	st.out = nil // nothing more goes out after a close or reset
+	st.out = nil
 	notify(st.readable)
 	notify(st.writable)
 }
 
-// receive appends data from the peer, which must stay within the window.
 func (st *Stream) receive(p []byte) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
-		return nil // racing our reset
+		return nil
 	}
 	if st.finRecv || len(st.buf)-st.off+len(p) > st.window {
 		return errProtocol
@@ -282,7 +264,6 @@ func (st *Stream) addCredit(n int) {
 	}
 }
 
-// abort ends the stream on a reset from the peer.
 func (st *Stream) abort() {
 	st.mu.Lock()
 	st.end(ErrReset)
@@ -290,7 +271,6 @@ func (st *Stream) abort() {
 	st.sess.remove(st.id)
 }
 
-// refuse resets a stream the session cannot take; called by the read loop.
 func (st *Stream) refuse() {
 	st.abort()
 	st.sess.control(frameReset, st.id, nil, nil)
@@ -298,14 +278,13 @@ func (st *Stream) refuse() {
 
 func (st *Stream) receiveDgram(p []byte) {
 	st.mu.Lock()
-	if !st.closed && len(st.dgrams) < dgramBacklog { // else drop, as UDP would
+	if !st.closed && len(st.dgrams) < dgramBacklog {
 		st.dgrams = append(st.dgrams, append([]byte(nil), p...))
 		notify(st.readable)
 	}
 	st.mu.Unlock()
 }
 
-// ReadDatagram returns the next datagram of a datagram stream.
 func (st *Stream) ReadDatagram() ([]byte, error) {
 	for {
 		st.mu.Lock()
@@ -327,8 +306,6 @@ func (st *Stream) ReadDatagram() ([]byte, error) {
 	}
 }
 
-// WriteDatagram sends p as one datagram. Like UDP it may drop p, here when
-// the session is congested, rather than delay it.
 func (st *Stream) WriteDatagram(p []byte) error {
 	if len(p) > maxPayload {
 		return errors.New("mux: datagram too large")

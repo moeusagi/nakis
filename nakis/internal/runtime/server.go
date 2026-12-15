@@ -45,10 +45,11 @@ type Lair struct {
 	tlsCfg   *tls.Config
 	muxOpts  nmux.Options
 
-	mu      sync.Mutex
-	conns   map[net.Conn]*connMark
-	closing bool
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	conns    map[net.Conn]*connMark
+	sessions map[*nmux.Session]struct{}
+	closing  bool
+	wg       sync.WaitGroup
 }
 
 func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
@@ -59,7 +60,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, cfg.MaxConns), logger: logger, conns: map[net.Conn]*connMark{}}
+	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, cfg.MaxConns), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Session]struct{}{}}
 	l.tlsCfg, err = secure.TLSServerConfig(secure.ServerOptions{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
 	if err != nil {
 		return nil, err
@@ -167,6 +168,11 @@ func (l *Lair) closeConns(onlyIdle bool) {
 }
 
 func (l *Lair) drainAll() {
+	l.mu.Lock()
+	for s := range l.sessions {
+		s.GoAway()
+	}
+	l.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		l.wg.Wait()
@@ -237,6 +243,10 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	ac := &authConn{Conn: tc, r: br}
 	sess := nmux.ServerWith(ac, l.muxOpts)
 	defer sess.Close()
+	l.mu.Lock()
+	l.sessions[sess] = struct{}{}
+	l.mu.Unlock()
+	defer func() { l.mu.Lock(); delete(l.sessions, sess); l.mu.Unlock() }()
 	var open atomic.Int32
 	for {
 		st, err := sess.Accept()
