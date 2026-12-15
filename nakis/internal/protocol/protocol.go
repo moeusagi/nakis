@@ -45,6 +45,16 @@ func ParseUUID(s string) ([]byte, error) {
 		}
 		out[i] = byte(v)
 	}
+	allZero := true
+	for _, b := range out {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return nil, errors.New("uuid is all zero")
+	}
 	return out, nil
 }
 
@@ -154,6 +164,11 @@ func DecodeAddr(b []byte) (string, uint16, int, error) {
 		if n == 0 || len(b) < 2+n+2 {
 			return "", 0, 0, errors.New("nakis: bad name")
 		}
+		for _, c := range b[2 : 2+n] {
+			if c <= 0x20 || c == 0x7f {
+				return "", 0, 0, errors.New("nakis: bad host char")
+			}
+		}
 		host = string(b[2 : 2+n])
 		off = 2 + n
 	default:
@@ -195,6 +210,20 @@ func netJoin(host string, port uint16) string {
 }
 
 const UoTHost = "udp.nakis.arpa"
+const MaxUDPRecord = 65535 + 259
+const AuthVersion byte = 2
+
+func AuthHello(id, binding []byte) []byte {
+	b := Tag(id, binding)
+	return append(b, AuthVersion)
+}
+
+func CheckAuth(id, binding, hello []byte) bool {
+	if len(hello) != AuthSize+1 || hello[AuthSize] != AuthVersion {
+		return false
+	}
+	return Check(id, binding, hello[:AuthSize])
+}
 
 func EncodeUDPRecord(host string, port uint16, data []byte) ([]byte, error) {
 	addr, err := EncodeAddr(host, port)
@@ -202,7 +231,7 @@ func EncodeUDPRecord(host string, port uint16, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	n := len(addr) + len(data)
-	if n <= 0 || n > 1<<20 {
+	if n <= 0 || n > MaxUDPRecord {
 		return nil, errors.New("nakis: udp record too large")
 	}
 	b := make([]byte, 0, 4+n)
@@ -217,7 +246,7 @@ func ReadUDPRecord(r io.Reader, buf []byte) (string, uint16, []byte, error) {
 		return "", 0, nil, err
 	}
 	n := int(binary.BigEndian.Uint32(h[:]))
-	if n <= 0 || n > 1<<20 {
+	if n <= 0 || n > MaxUDPRecord {
 		return "", 0, nil, errors.New("nakis: bad udp record length")
 	}
 	if cap(buf) < n {

@@ -42,16 +42,14 @@ var udpTimeouts = map[int]time.Duration{
 }
 
 func udpIdle(cur time.Duration, port int) time.Duration {
-	if t, ok := udpTimeouts[port]; ok {
-		if t > cur {
-			return t
-		}
+	t := udpTimeout
+	if v, ok := udpTimeouts[port]; ok {
+		t = v
+	}
+	if cur > t {
 		return cur
 	}
-	if cur == 0 {
-		return udpTimeout
-	}
-	return udpTimeout
+	return t
 }
 
 type tuning struct {
@@ -60,9 +58,10 @@ type tuning struct {
 }
 
 type carrier struct {
-	sess   *nmux.Session
-	seq    uint64
-	opened time.Time
+	sess     *nmux.Session
+	seq      uint64
+	reserved atomic.Int32
+	opened   time.Time
 }
 
 func (c *carrier) alive() bool { return c.sess != nil && c.sess.Err() == nil }
@@ -81,16 +80,16 @@ func newFurPool(maxCarriers, maxStreams int) *furPool {
 	return &furPool{maxCarriers: maxCarriers, maxStreams: maxStreams}
 }
 
-func (p *furPool) add(c *carrier) {
+func (p *furPool) add(c *carrier) bool {
 	if c == nil {
-		return
+		return false
 	}
 	c.seq = p.seq.Add(1)
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
-		p.mu.Unlock()
 		_ = c.sess.Close()
-		return
+		return false
 	}
 	dead := p.all[:0]
 	for _, old := range p.all {
@@ -103,19 +102,22 @@ func (p *furPool) add(c *carrier) {
 	p.all = dead
 	if len(p.all) >= p.maxCarriers {
 		for i, old := range p.all {
-			if old.sess.NumStreams() == 0 {
+			if old.sess.NumStreams() == 0 && old.reserved.Load() == 0 {
 				p.all = append(p.all[:i], p.all[i+1:]...)
 				_ = old.sess.Close()
 				break
 			}
 		}
 	}
-	p.all = append(p.all, c)
-	onAdd := p.onAdd
-	p.mu.Unlock()
-	if onAdd != nil {
-		go onAdd(c)
+	if len(p.all) >= p.maxCarriers {
+		_ = c.sess.Close()
+		return false
 	}
+	p.all = append(p.all, c)
+	if p.onAdd != nil {
+		go p.onAdd(c)
+	}
+	return true
 }
 
 func (p *furPool) pick() *carrier {
@@ -130,7 +132,7 @@ func (p *furPool) pick() *carrier {
 		if !c.alive() || c.sess.Draining() {
 			continue
 		}
-		if c.sess.NumStreams() >= p.maxStreams {
+		if c.sess.NumStreams()+int(c.reserved.Load()) >= p.maxStreams {
 			continue
 		}
 		r := c.sess.RTT()
@@ -142,7 +144,7 @@ func (p *furPool) pick() *carrier {
 		if !c.alive() || c.sess.Draining() {
 			continue
 		}
-		n := c.sess.NumStreams()
+		n := c.sess.NumStreams() + int(c.reserved.Load())
 		if n >= p.maxStreams {
 			continue
 		}
@@ -161,10 +163,13 @@ func (p *furPool) pick() *carrier {
 			best, bestWait = c, wait
 		}
 	}
-	if best != nil {
-		return best
+	if best == nil {
+		best = fallback
 	}
-	return fallback
+	if best != nil {
+		best.reserved.Add(1)
+	}
+	return best
 }
 func (p *furPool) drop(c *carrier) {
 	p.mu.Lock()
@@ -365,9 +370,13 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		handshake: cfg.HandshakeTimeout.D(),
 		step:      raceStep,
 		dns:       resolver.NewNames(dnsTTL, nil),
-		spare:     func(c *carrier) { k.pool.add(c) },
-		book:      map[string]*scoreCard{},
-		mux:       k.muxOpts,
+		spare: func(c *carrier) {
+			if !k.pool.add(c) {
+				_ = c.sess.Close()
+			}
+		},
+		book: map[string]*scoreCard{},
+		mux:  k.muxOpts,
 	}
 	k.scout.dialer = net.Dialer{
 		Timeout:   cfg.DialTimeout.D(),
@@ -503,7 +512,10 @@ func (k *Kitten) spawn() {
 		}
 		return
 	}
-	k.pool.add(c)
+	if !k.pool.add(c) {
+		_ = c.sess.Close()
+		return
+	}
 	if k.firstUp.CompareAndSwap(false, true) {
 		k.logger.Info("first tunnel is up")
 	}
@@ -524,7 +536,10 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 	if err != nil {
 		return nil, err
 	}
-	k.pool.add(c)
+	if !k.pool.add(c) {
+		return nil, errors.New("carrier limit reached")
+	}
+	c.reserved.Add(1)
 	return c, nil
 }
 
@@ -536,6 +551,7 @@ func (k *Kitten) openStream(ctx context.Context, kind byte, addr []byte) (*nmux.
 			return nil, nil, err
 		}
 		st, err := c.sess.Open(kind, addr)
+		c.reserved.Add(-1)
 		if err == nil {
 			k.poke()
 			return st, c, nil
@@ -727,7 +743,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	var peer atomic.Pointer[net.UDPAddr]
 	var idleTimeout atomic.Int64
 	var active atomic.Int64
-	idleTimeout.Store(int64(udpTimeout))
+	idleTimeout.Store(0)
 	active.Store(time.Now().UnixNano())
 	var wantPort uint16
 	if ip, err := netip.ParseAddr(req.host); err == nil && !ip.IsUnspecified() {
@@ -813,6 +829,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	case <-upDone:
 	case <-ctx.Done():
 	}
+	_ = app.Close()
 	_ = relay.Close()
 	<-upDone
 	_ = st.CloseWrite()
@@ -946,15 +963,25 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 		return nil, err
 	}
 	_ = tc.SetWriteDeadline(time.Now().Add(s.handshake))
-	_, err = tc.Write(protocol.Tag(s.id, bind))
+	_, err = tc.Write(protocol.AuthHello(s.id, bind))
 	_ = tc.SetWriteDeadline(time.Time{})
 	if err != nil {
 		return nil, err
 	}
+	_ = tc.SetReadDeadline(time.Now().Add(s.handshake))
+	var ack [2]byte
+	if _, err := io.ReadFull(tc, ack[:]); err != nil {
+		_ = tc.Close()
+		return nil, err
+	}
+	_ = tc.SetReadDeadline(time.Time{})
+	if ack[0] != protocol.AuthVersion || ack[1] != 0 {
+		_ = tc.Close()
+		return nil, fmt.Errorf("auth refused: version=%d code=%d", ack[0], ack[1])
+	}
 	sess := nmux.ClientWith(tc, s.mux)
 	return &carrier{sess: sess, opened: time.Now()}, nil
 }
-
 func (s *scout) dialTo(ctx context.Context, addr string) (*carrier, error) {
 	start := time.Now()
 	raw, err := s.dialer.DialContext(ctx, "tcp", addr)

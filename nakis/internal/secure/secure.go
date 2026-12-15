@@ -52,7 +52,7 @@ func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 	cfg := &tls.Config{
 		ServerName:                  o.ServerName,
 		MinVersion:                  tls.VersionTLS13,
-		NextProtos:                  []string{"h2", "http/1.1"},
+		NextProtos:                  []string{"http/1.1"},
 		DynamicRecordSizingDisabled: true,
 		ClientSessionCache:          tls.NewLRUClientSessionCache(64),
 	}

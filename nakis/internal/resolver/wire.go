@@ -81,6 +81,9 @@ func parseResponse(msg []byte, id uint16, qtype uint16) ([]string, time.Duration
 		return nil, 0, 0, errors.New("dns: wrong id")
 	}
 	flags := binary.BigEndian.Uint16(msg[2:])
+	if flags&0x8000 == 0 {
+		return nil, 0, 0, errors.New("dns: not a response")
+	}
 	rcode := int(flags & 0xF)
 	qd := int(binary.BigEndian.Uint16(msg[4:]))
 	an := int(binary.BigEndian.Uint16(msg[6:]))
@@ -154,10 +157,16 @@ func queryWire(ctx context.Context, server, host string, qtype uint16) ([]string
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	if n < 4 {
+	if n < 12 {
 		return nil, 0, 0, errors.New("dns: short udp reply")
 	}
-	flags := binary.BigEndian.Uint16(msg[2:])
+	flags := binary.BigEndian.Uint16(buf[2:])
+	if flags&0x8000 == 0 {
+		return nil, 0, 0, errors.New("dns: not a response")
+	}
+	if binary.BigEndian.Uint16(buf[:2]) != id {
+		return nil, 0, 0, errors.New("dns: wrong id")
+	}
 	if flags&0x0200 != 0 {
 		conn.Close()
 		return queryWireTCP(ctx, server, msg, id, qtype)

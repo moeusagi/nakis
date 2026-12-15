@@ -34,8 +34,9 @@ type connMark struct{ busy atomic.Int32 }
 type Lair struct {
 	cfg      config.ServerConfig
 	id       []byte
-	guard    bool
+	uotMem   atomic.Int64
 	slots    chan struct{}
+	hsSlots  chan struct{}
 	names    *resolver.NameCache
 	logger   *slog.Logger
 	resolver *resolver.DNSPool
@@ -57,7 +58,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, cfg.MaxConns), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Session]struct{}{}}
+	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, cfg.MaxConns), hsSlots: make(chan struct{}, min(cfg.MaxConns, 128)), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Session]struct{}{}}
 	l.tlsCfg, err = secure.TLSServerConfig(secure.ServerOptions{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
 	if err != nil {
 		return nil, err
@@ -224,6 +225,17 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 			l.logger.Error("handleConn panic", "err", r)
 		}
 	}()
+	select {
+	case l.hsSlots <- struct{}{}:
+	default:
+		return
+	}
+	released := false
+	defer func() {
+		if !released {
+			<-l.hsSlots
+		}
+	}()
 	tuneConn(raw)
 	tc, br, bind, ok := l.welcome(ctx, raw)
 	if !ok {
@@ -231,16 +243,22 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	}
 	defer tc.Close()
 	_ = tc.SetReadDeadline(time.Now().Add(min(l.cfg.HandshakeTimeout.D(), 3*time.Second)))
-	peek, err := br.Peek(protocol.AuthSize)
+	peek, err := br.Peek(protocol.AuthSize + 1)
 	if err != nil {
 		_ = tc.Close()
 		return
 	}
-	if !protocol.Check(l.id, bind, peek) {
+	if !protocol.CheckAuth(l.id, bind, peek) {
 		_ = tc.Close()
 		return
 	}
-	_, _ = br.Discard(protocol.AuthSize)
+	_, _ = br.Discard(protocol.AuthSize + 1)
+	_ = tc.SetReadDeadline(time.Time{})
+	if _, err := tc.Write([]byte{protocol.AuthVersion, 0}); err != nil {
+		return
+	}
+	released = true
+	<-l.hsSlots
 	_ = tc.SetReadDeadline(time.Time{})
 	ac := &authConn{Conn: tc, r: br}
 	sess := nmux.ServerWith(ac, l.muxOpts)

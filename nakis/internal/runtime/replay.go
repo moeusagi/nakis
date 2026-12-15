@@ -22,8 +22,9 @@ type replayConn struct {
 	ctx  context.Context
 	addr []byte
 
-	mu         sync.Mutex
-	rmu        sync.Mutex
+	wmu sync.Mutex
+	mu  sync.Mutex
+
 	cur        *nmux.Stream
 	card       *carrier
 	started    bool
@@ -60,7 +61,7 @@ func (c *replayConn) Read(p []byte) (int, error) {
 					c.mu.Unlock()
 					return 0, err
 				}
-				if cr.n == 0 && c.retry(s, err) {
+				if cr.n == 0 && c.replay(s, err) {
 					continue
 				}
 				return 0, err
@@ -75,7 +76,7 @@ func (c *replayConn) Read(p []byte) (int, error) {
 			return n, err
 		}
 		if err != nil {
-			if !c.isAnswered() && c.retry(s, err) {
+			if !c.isAnswered() && c.replay(s, err) {
 				continue
 			}
 			return 0, err
@@ -102,6 +103,8 @@ func (c *replayConn) isAnswered() bool {
 }
 
 func (c *replayConn) Write(p []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -122,13 +125,14 @@ func (c *replayConn) Write(p []byte) (int, error) {
 		}
 	}
 	s := c.cur
-	c.mu.Unlock()
 	if s == nil {
+		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
+	c.mu.Unlock()
 	_, err := s.Write(p)
 	if err != nil {
-		if c.retry(s, err) {
+		if c.retryLocked(s, err) {
 			return len(p), nil
 		}
 		return 0, err
@@ -136,7 +140,13 @@ func (c *replayConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *replayConn) retry(failed *nmux.Stream, cause error) bool {
+func (c *replayConn) replay(failed *nmux.Stream, cause error) bool {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.retryLocked(failed, cause)
+}
+
+func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
 	c.mu.Lock()
 	if c.closed || c.answered || !c.replayable || c.replays >= replayMaxTimes {
 		c.mu.Unlock()
@@ -146,25 +156,14 @@ func (c *replayConn) retry(failed *nmux.Stream, cause error) bool {
 		c.mu.Unlock()
 		return true
 	}
-	c.mu.Unlock()
-	c.rmu.Lock()
-	defer c.rmu.Unlock()
-	c.mu.Lock()
-	if c.closed || c.answered || !c.replayable || c.replays >= replayMaxTimes || c.cur != failed {
-		ok := c.cur != failed && c.replayable
-		c.mu.Unlock()
-		return ok
-	}
 	card := c.card
+	if card != nil && card.alive() && card.sess.Err() == nil && !errors.Is(cause, io.EOF) && !errors.Is(cause, net.ErrClosed) && !errors.Is(cause, nmux.ErrClosed) {
+		c.mu.Unlock()
+		return false
+	}
 	data := append([]byte(nil), c.buf...)
 	writeDone := c.writeDone
 	c.mu.Unlock()
-	if card == nil {
-		return false
-	}
-	if card.alive() && card.sess.Err() == nil && !errors.Is(cause, io.EOF) && !errors.Is(cause, net.ErrClosed) && !errors.Is(cause, nmux.ErrClosed) {
-		return false
-	}
 	ns, nc, err := c.k.openStream(c.ctx, nmux.KindStream, c.addr)
 	if err != nil {
 		return false
@@ -178,6 +177,7 @@ func (c *replayConn) retry(failed *nmux.Stream, cause error) bool {
 	if writeDone {
 		_ = ns.CloseWrite()
 	}
+	_ = failed.Abort()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -192,6 +192,8 @@ func (c *replayConn) retry(failed *nmux.Stream, cause error) bool {
 }
 
 func (c *replayConn) CloseWrite() error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	c.mu.Lock()
 	c.writeDone = true
 	s := c.cur
@@ -199,7 +201,18 @@ func (c *replayConn) CloseWrite() error {
 	if s == nil {
 		return nil
 	}
-	return s.CloseWrite()
+	if err := s.CloseWrite(); err != nil {
+		if c.retryLocked(s, err) {
+			c.mu.Lock()
+			s2 := c.cur
+			c.mu.Unlock()
+			if s2 != nil {
+				return s2.CloseWrite()
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func (c *replayConn) Close() error {

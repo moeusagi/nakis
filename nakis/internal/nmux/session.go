@@ -61,6 +61,10 @@ type Session struct {
 	pinged      atomic.Int64
 	busy        atomic.Bool
 	closing     atomic.Int64
+	closingSeq  atomic.Uint64
+	pingSeq     atomic.Uint64
+	pingMu      sync.Mutex
+	pings       map[uint64]int64
 	agg         *scheduler.Pacer
 	tickMin     time.Duration
 	probeAfter  time.Duration
@@ -202,7 +206,8 @@ func (s *Session) retire(now int64) bool {
 func (s *Session) end() {
 	now := nanotime()
 	if s.closing.CompareAndSwap(0, now) {
-		s.sendPing(now)
+		seq := s.sendPing(now)
+		s.closingSeq.Store(seq)
 	}
 }
 
@@ -416,11 +421,23 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 		s.control(framePong, 0, p, nil)
 		return nil
 	case framePong:
-		if len(p) == 8 {
-			t := int64(binary.BigEndian.Uint64(p))
-			s.sampleRTT(time.Duration(nanotime() - t))
-			if t == s.closing.Load() {
-				return ErrClosed
+		if len(p) == 16 {
+			seq := binary.BigEndian.Uint64(p[:8])
+			t := int64(binary.BigEndian.Uint64(p[8:]))
+			s.pingMu.Lock()
+			sent, ok := s.pings[seq]
+			if ok {
+				delete(s.pings, seq)
+			}
+			s.pingMu.Unlock()
+			if ok && sent == t {
+				d := time.Duration(nanotime() - sent)
+				if d > 0 && d < 10*time.Minute {
+					s.sampleRTT(d)
+				}
+				if seq == s.closingSeq.Load() && seq != 0 {
+					return ErrClosed
+				}
 			}
 		}
 		return nil
@@ -458,7 +475,9 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 	}
 	switch typ {
 	case frameData:
-		return st.receive(p)
+		if err := st.receive(p); err != nil {
+			st.refuse()
+		}
 	case frameFin:
 		st.receiveFin()
 	case frameReset:
@@ -467,7 +486,12 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 		if len(p) != 4 {
 			return errProtocol
 		}
-		st.addCredit(int(binary.BigEndian.Uint32(p)))
+		inc := binary.BigEndian.Uint32(p)
+		if inc > 1<<30 {
+			st.refuse()
+		} else {
+			st.addCredit(int(inc))
+		}
 	case frameDgram:
 		st.receiveDgram(p)
 	}
@@ -475,6 +499,9 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 }
 
 func (s *Session) sampleRTT(d time.Duration) {
+	if d > 10*time.Minute {
+		return
+	}
 	d = max(d, 1)
 	if old := s.rtt.Load(); old != 0 {
 		d = (7*time.Duration(old) + d) / 8
@@ -529,9 +556,22 @@ func (s *Session) ping(now int64) {
 	}
 }
 
-func (s *Session) sendPing(now int64) {
+func (s *Session) sendPing(now int64) uint64 {
+	seq := s.pingSeq.Add(1)
+	s.pingMu.Lock()
+	s.pings[seq] = now
+	for k, at := range s.pings {
+		if now-at > int64(2*time.Minute) {
+			delete(s.pings, k)
+		}
+	}
+	s.pingMu.Unlock()
 	s.pinged.Store(now)
-	s.control(framePing, 0, binary.BigEndian.AppendUint64(nil, uint64(now)), nil)
+	var p [16]byte
+	binary.BigEndian.PutUint64(p[:8], seq)
+	binary.BigEndian.PutUint64(p[8:], uint64(now))
+	s.control(framePing, 0, p[:], nil)
+	return seq
 }
 
 func (s *Session) addr(remote bool) net.Addr {

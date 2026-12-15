@@ -44,7 +44,7 @@ func Relay(local, remote net.Conn) {
 	finish := func(err error) {
 		once.Do(func() {
 			if err != nil {
-				abortConn(local)
+				abortStream(local)
 				abortStream(remote)
 			}
 			_ = local.Close()

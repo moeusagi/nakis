@@ -12,7 +12,18 @@ import (
 	"github.com/n-yarvex/nakis/internal/protocol"
 )
 
+const (
+	uotStreamCost = 160 << 10
+	uotBudget     = 64 << 20
+)
+
 func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
+	if l.uotMem.Add(uotStreamCost) > uotBudget {
+		l.uotMem.Add(-uotStreamCost)
+		_ = st.Abort()
+		return
+	}
+	defer l.uotMem.Add(-uotStreamCost)
 	if !l.cfg.UDP {
 		_ = st.Abort()
 		return
@@ -73,11 +84,13 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 				continue
 			}
 			if err := writeRec(ip.String(), ap.Port(), buf[:n]); err != nil {
+				_ = st.Abort()
 				return
 			}
 		}
 	}()
 	defer func() {
+		_ = st.Abort()
 		_ = pc.Close()
 		<-replyDone
 	}()
@@ -101,9 +114,9 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 		if !l.cfg.AllowPrivate && blockedAddr(ip) {
 			continue
 		}
+		note(netip.AddrPortFrom(ip, port))
 		if _, err := pc.WriteTo(data, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))); err != nil {
 			continue
 		}
-		note(netip.AddrPortFrom(ip, port))
 	}
 }

@@ -193,6 +193,10 @@ func runECH(args []string) {
 	id := fs.Int("id", 1, "ECH config id (0-255)")
 	out := fs.String("out", "", "write ech_keys.json and ech_config.txt into this directory instead of printing")
 	_ = fs.Parse(args)
+	if *id < 0 || *id > 255 {
+		fmt.Fprintln(os.Stderr, "ech: -id must be 0..255")
+		os.Exit(2)
+	}
 	if *public == "" {
 		fmt.Fprintln(os.Stderr, "ech: -public-name is required")
 		os.Exit(2)
