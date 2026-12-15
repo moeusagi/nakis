@@ -85,6 +85,12 @@ func (m *Machine) maybeSwitch(f Facts, s Sample) {
 }
 
 func (m *Machine) pick(f Facts, s Sample) (State, string) {
+	if m.state == Probe && f.Timeout < 0.1 && f.Stall < 0.1 {
+		return Recover, "recovering"
+	}
+	if m.state == Recover && f.Timeout < 0.05 && f.Stall < 0.1 && f.Goodput > 0 {
+		return Stream, "recovered"
+	}
 	switch {
 	case f.Failures >= 4 || f.Timeout > 0.75:
 		return Blackout, "link unreachable"

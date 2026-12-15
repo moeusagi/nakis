@@ -116,7 +116,7 @@ func (c *controller) plan(in Input) Plan {
 		c.rttVar = durationEWMA(c.rttVar, diff, 4)
 	}
 	c.observeQueue(in)
-	dec := c.auto.Observe(autotune.Sample{RTT: in.RTT, QueueBytes: in.Queued, Streams: in.Streams, Now: in.Now})
+	dec := c.auto.Observe(autotune.Sample{RTT: in.RTT, QueueBytes: in.Queued, Streams: in.Streams, Success: true, Now: in.Now})
 	c.batch = clampInt((c.batch+dec.Batch)/2, c.opt.FloorBatch, c.opt.CeilBatch)
 	c.frame = clampInt((c.frame+dec.Frame)/2, c.opt.MinFrame, c.opt.MaxFrame)
 	if dec.Delay > 0 {
@@ -274,6 +274,7 @@ func (c *controller) delayFor(in Input) time.Duration {
 }
 
 func (c *controller) report(s Sample) {
+	c.auto.Observe(autotune.Sample{RTT: s.RTT, QueueBytes: s.Queued, Streams: s.Streams, Bytes: s.Bytes, Took: s.Took, Success: true, Now: s.At})
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s.RTT == 0 {
