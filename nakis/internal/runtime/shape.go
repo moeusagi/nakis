@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"time"
+
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/nmux"
 	"github.com/n-yarvex/nakis/internal/scheduler"
@@ -38,7 +40,7 @@ func clientMuxOptions(cfg config.ClientConfig) nmux.Options {
 	return nmux.Options{
 		RawPacer: true,
 		Pacer:    pacerOpts(cfg.SendPack, cfg.SendTail, cfg.SendQuiet, cfg.ShapeUp, cfg.ShapeWait, true),
-		TickMin:  cfg.Keepalive.D(), ProbeAfter: cfg.Keepalive.D(), SilentPing: 2 * cfg.Keepalive.D(), PongTimeout: 2 * cfg.Keepalive.D(), HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
+		TickMin:  3 * time.Second, ProbeAfter: cfg.Keepalive.D(), SilentPing: 2 * cfg.Keepalive.D(), PongTimeout: 4 * time.Second, HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
 	}
 }
 
@@ -46,6 +48,6 @@ func serverMuxOptions(cfg config.ServerConfig) nmux.Options {
 	return nmux.Options{
 		RawPacer: true,
 		Pacer:    pacerOpts(cfg.SendPack, cfg.SendTail, cfg.SendQuiet, cfg.ShapeUp, cfg.ShapeWait, false),
-		TickMin:  cfg.Keepalive.D(), ProbeAfter: cfg.Keepalive.D(), SilentPing: 2 * cfg.Keepalive.D(), PongTimeout: 2 * cfg.Keepalive.D(), HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
+		TickMin:  3 * time.Second, ProbeAfter: cfg.Keepalive.D(), SilentPing: 2 * cfg.Keepalive.D(), PongTimeout: 4 * time.Second, HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
 	}
 }

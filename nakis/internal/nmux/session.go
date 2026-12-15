@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	initialWindow = 256 << 10
-	maxWindow     = 16 << 20
+	initialWindow = 1 << 20
+	maxWindow     = 32 << 20
 	batchSize     = 64 << 10
 	dgramQueue    = 64 << 10
 	maxUrgent     = 1 << 20

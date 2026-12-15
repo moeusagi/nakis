@@ -123,6 +123,21 @@ func (p *furPool) pick() *carrier {
 	defer p.mu.Unlock()
 	var best *carrier
 	var bestWait time.Duration
+	var fallback *carrier
+	var fallbackWait time.Duration
+	var bestRTT time.Duration
+	for _, c := range p.all {
+		if !c.alive() || c.sess.Draining() {
+			continue
+		}
+		if c.sess.NumStreams() >= p.maxStreams {
+			continue
+		}
+		r := c.sess.RTT()
+		if r > 0 && (bestRTT == 0 || r < bestRTT) {
+			bestRTT = r
+		}
+	}
 	for _, c := range p.all {
 		if !c.alive() || c.sess.Draining() {
 			continue
@@ -136,11 +151,20 @@ func (p *furPool) pick() *carrier {
 			rtt = 100 * time.Millisecond
 		}
 		wait := rtt + time.Duration(n)*rtt/4
+		if fallback == nil || wait < fallbackWait {
+			fallback, fallbackWait = c, wait
+		}
+		if bestRTT > 0 && rtt > bestRTT*3/2+50*time.Millisecond {
+			continue
+		}
 		if best == nil || wait < bestWait || (wait == bestWait && c.seq > best.seq) {
 			best, bestWait = c, wait
 		}
 	}
-	return best
+	if best != nil {
+		return best
+	}
+	return fallback
 }
 func (p *furPool) drop(c *carrier) {
 	p.mu.Lock()
