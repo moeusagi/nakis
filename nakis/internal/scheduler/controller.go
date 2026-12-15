@@ -206,7 +206,8 @@ func (c *controller) pickMode(in Input) {
 	}
 	c.mode = next
 	c.hold = 0
-
+	// Each mode change starts near the middle of the legal range instead
+	// of inheriting an extreme left by the previous phase.
 	switch c.mode {
 	case ModeInteractive:
 		c.batch = clampInt(c.opt.StartBatch/2, c.opt.FloorBatch, c.opt.CeilBatch)
@@ -320,7 +321,9 @@ func (c *controller) report(s Sample) {
 	if s.Gap > 0 && s.Gap < time.Second {
 		c.lastGap = durationEWMA(c.lastGap, s.Gap, 8)
 	}
-
+	// The delay tracks the arrival gap a little: if writers are clustered
+	// we can afford to wait for a fuller real batch, if they are sparse we
+	// must not add avoidable latency.
 	if c.lastGap > 0 {
 		c.delay = durationEWMA(c.delay, clampDur(c.lastGap, c.opt.MinDelay, c.opt.MaxDelay), 16)
 	}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/n-yarvex/nakis/internal/config"
+	"github.com/n-yarvex/nakis/internal/doh"
 	"github.com/n-yarvex/nakis/internal/nmux"
 	"github.com/n-yarvex/nakis/internal/protocol"
 	"github.com/n-yarvex/nakis/internal/resolver"
@@ -32,16 +33,16 @@ const (
 type connMark struct{ busy atomic.Int32 }
 
 type Lair struct {
-	cfg      config.ServerConfig
-	id       []byte
-	uotMem   atomic.Int64
-	slots    chan struct{}
-	hsSlots  chan struct{}
-	names    *resolver.NameCache
-	logger   *slog.Logger
-	resolver *resolver.DNSPool
-	tlsCfg   *tls.Config
-	muxOpts  nmux.Options
+	cfg     config.ServerConfig
+	id      []byte
+	uotMem  atomic.Int64
+	slots   chan struct{}
+	hsSlots chan struct{}
+	names   *resolver.NameCache
+	logger  *slog.Logger
+	doh     *doh.Resolver
+	tlsCfg  *tls.Config
+	muxOpts nmux.Options
 
 	mu       sync.Mutex
 	conns    map[net.Conn]*connMark
@@ -63,21 +64,13 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.resolver = resolver.NewDNSPool(cfg.DNS)
-	lookup := net.DefaultResolver.LookupIPAddr
-	if l.resolver != nil {
-		lookup = l.resolver.LookupIPAddr
-	}
-	var ttlLookup resolver.LookupTTLFunc
-	if l.resolver != nil {
-		ttlLookup = l.resolver.LookupTTL
-	}
-	l.names = resolver.NewNamesWithTTL(60*time.Second, lookup, ttlLookup)
+	l.doh = doh.New(cfg.DoH)
+	l.names = resolver.NewNames(5*time.Second, dohLookup(l.doh))
 	l.muxOpts = serverMuxOptions(cfg)
-	for _, addr := range cfg.DNS {
+	for _, addr := range cfg.DoH {
 		logger.Info("行き先を調べる DNS のお手伝いさんが来たよ", "server", addr)
 	}
-	logger.Info("にゃんこ屋さんのサーバー、準備OKだよ", "listen", cfg.Listen, "ech_keys", len(cfg.ECHKeys), "dns", len(cfg.DNS))
+	logger.Info("にゃんこ屋さんのサーバー、準備OKだよ", "listen", cfg.Listen, "ech_keys", len(cfg.ECHKeys), "doh", len(cfg.DoH))
 	return l, nil
 }
 

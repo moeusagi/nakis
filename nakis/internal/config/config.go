@@ -30,6 +30,7 @@ type ClientConfig struct {
 	SNI        string   `json:"sni"`
 	TLSPins    []string `json:"tls_pins"`
 	ECHConfig  string   `json:"ech_config"`
+	DoH        []string `json:"doh"`
 	MaxStreams int      `json:"max_streams"`
 	Window     int      `json:"window"`
 	MaxWindow  int      `json:"max_window"`
@@ -41,7 +42,7 @@ type ClientConfig struct {
 type ServerConfig struct {
 	Listen     string   `json:"listen"`
 	UUID       string   `json:"uuid"`
-	DNS        []string `json:"dns"`
+	DoH        []string `json:"doh"`
 	LogLevel   string   `json:"log_level"`
 	TLSCert    string   `json:"tls_cert"`
 	TLSKey     string   `json:"tls_key"`

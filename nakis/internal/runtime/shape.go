@@ -1,6 +1,9 @@
 package runtime
 
 import (
+	"context"
+	"github.com/n-yarvex/nakis/internal/doh"
+	"net"
 	"time"
 
 	"github.com/n-yarvex/nakis/internal/config"
@@ -60,4 +63,18 @@ func clientMuxOptions(cfg config.ClientConfig) nmux.Options {
 
 func serverMuxOptions(cfg config.ServerConfig) nmux.Options {
 	return buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
+}
+
+func dohLookup(r *doh.Resolver) func(context.Context, string) ([]net.IPAddr, error) {
+	return func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		addrs, err := r.Lookup(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]net.IPAddr, 0, len(addrs))
+		for _, a := range addrs {
+			out = append(out, net.IPAddr{IP: net.IP(a.AsSlice())})
+		}
+		return out, nil
+	}
 }

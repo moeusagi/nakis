@@ -110,7 +110,7 @@ validate() {
     host)   [[ "$v" =~ ^[A-Za-z0-9._:-]+$ ]] && [[ "$v" != *..* ]] ;;
     hosts)  local h; [ -n "$v" ] || return 1
             while IFS= read -r h; do validate host "$h" || return 1; done < <(tr ',' '\n' <<<"$v") ;;
-    dns)    local d; while IFS= read -r d; do
+    doh)    local d; while IFS= read -r d; do
               [ -n "$d" ] || return 1
               [[ "$d" =~ ^[0-9A-Fa-f:.]+$ ]] || [[ "$d" =~ ^\[[0-9A-Fa-f:.]+\]:[0-9]+$ ]] || [[ "$d" =~ ^[0-9.]+:[0-9]+$ ]] || return 1
             done < <(tr ',' '\n' <<<"$v") ;;
@@ -124,19 +124,19 @@ validate() {
 
 # ---------------------------------------------------------------- 设置 ----
 
-KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DNS LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
+KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
 
 set_defaults() {
   HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; UUID=; NODE_NAME=nakis
   TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
-  DNS=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=1048576; MAX_WINDOW=33554432; SEND_PACK=20000; SEND_TAIL=512; SHAPE_UP=[]
+  DOH=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=1048576; MAX_WINDOW=33554432; SEND_PACK=20000; SEND_TAIL=512; SHAPE_UP=[]
 }
 
 kind_of() {
   case "$1" in
     HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; UUID) echo uuid ;;
     NODE_NAME) echo name ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
-    ECH) echo bit ;; DNS) echo dns ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65535 ;; SHAPE_UP) echo raw ;;
+    ECH) echo bit ;; DOH) echo doh ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65535 ;; SHAPE_UP) echo raw ;;
     LOG_LEVEL) echo level ;;
   esac
 }
@@ -468,17 +468,17 @@ make_ech() {
 }
 
 render_server_json() {
-  local listen=$BIND dns= first=1 d ech_json=
+  local listen=$BIND doh= first=1 d ech_json=
   if [ "$ECH" = 1 ]; then
     ech_json=$(cat "$CONF/ech_keys.json" 2>/dev/null) && [ -n "$ech_json" ] || { warn "读不到 ECH 密钥：$CONF/ech_keys.json"; return 1; }
   fi
   [[ "$listen" == *:* ]] && listen="[$listen]"
   listen="$listen:$PORT"
-  if [ -n "$DNS" ]; then
+  if [ -n "$DOH" ]; then
     while IFS= read -r d; do
-      if [ "$first" = 1 ]; then dns="\"$d\""; first=0; else dns="$dns, \"$d\""; fi
+      if [ "$first" = 1 ]; then doh="\"$d\""; first=0; else doh="$doh, \"$d\""; fi
     done < <(tr ',' '
-' <<<"$DNS")
+' <<<"$DOH")
   fi
   {
     echo "{"
@@ -1045,12 +1045,12 @@ wizard() {
 
   if interactive && [ "$ADVANCED" != 1 ]; then
     echo
-    if yesno "要自定义高级参数吗（监听地址、DNS、限制、超时、合包 / 整形、拥塞控制…）？" n; then ADVANCED=1; fi
+    if yesno "要自定义高级参数吗（监听地址、DOH、限制、超时、合包 / 整形、拥塞控制…）？" n; then ADVANCED=1; fi
   fi
   echo
   echo "${C_B}—— 高级参数 ——${C_0}"
   prompt BIND "监听地址（0.0.0.0 = 所有 IPv4；:: = 所有地址）" "" adv
-  prompt DNS "解析目标域名用的 DNS 服务器（逗号分隔，留空 = 系统默认）" opt adv
+  prompt DOH "解析目标域名用的 DOH 服务器（逗号分隔，留空 = 系统默认）" opt adv
   prompt LOG_LEVEL "日志级别（debug / info / warn / error）" "" adv
 }
 
