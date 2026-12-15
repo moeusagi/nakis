@@ -38,16 +38,22 @@ func pacerOpts(pack, tail, quiet int, shape [][2]int, wait config.Span, up bool)
 
 func clientMuxOptions(cfg config.ClientConfig) nmux.Options {
 	return nmux.Options{
-		RawPacer: true,
-		Pacer:    pacerOpts(cfg.SendPack, cfg.SendTail, cfg.SendQuiet, cfg.ShapeUp, cfg.ShapeWait, true),
-		TickMin:  3 * time.Second, ProbeAfter: cfg.Keepalive.D(), SilentPing: 2 * cfg.Keepalive.D(), PongTimeout: 4 * time.Second, HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
+		Pacer:            pacerOpts(cfg.SendPack, cfg.SendTail, cfg.SendQuiet, cfg.ShapeUp, cfg.ShapeWait, true),
+		TickMin:          3 * time.Second,
+		ProbeAfter:       cfg.Keepalive.D(),
+		SilentPing:       2 * cfg.Keepalive.D(),
+		PongTimeout:      4 * time.Second,
+		HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
 	}
 }
 
 func serverMuxOptions(cfg config.ServerConfig) nmux.Options {
 	return nmux.Options{
-		RawPacer: true,
-		Pacer:    pacerOpts(cfg.SendPack, cfg.SendTail, cfg.SendQuiet, cfg.ShapeUp, cfg.ShapeWait, false),
-		TickMin:  3 * time.Second, ProbeAfter: cfg.Keepalive.D(), SilentPing: 2 * cfg.Keepalive.D(), PongTimeout: 4 * time.Second, HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
+		Pacer:            pacerOpts(cfg.SendPack, cfg.SendTail, cfg.SendQuiet, cfg.ShapeUp, cfg.ShapeWait, false),
+		TickMin:          3 * time.Second,
+		ProbeAfter:       cfg.Keepalive.D(),
+		SilentPing:       2 * cfg.Keepalive.D(),
+		PongTimeout:      4 * time.Second,
+		HalfCloseTimeout: cfg.HalfCloseTimeout.D(),
 	}
 }

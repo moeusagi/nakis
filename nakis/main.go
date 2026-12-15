@@ -19,7 +19,6 @@ import (
 
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/link"
-	"github.com/n-yarvex/nakis/internal/resolver"
 	"github.com/n-yarvex/nakis/internal/runtime"
 	"github.com/n-yarvex/nakis/internal/secure"
 )
@@ -341,5 +340,3 @@ func runSub(args []string) {
 		fmt.Printf("%d\t%s\t%s\n", i+1, n.Name, n.Config.Server)
 	}
 }
-
-var _ = resolver.Interleave

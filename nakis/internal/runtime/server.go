@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -278,9 +277,6 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 	defer st.Close()
 	switch st.Kind() {
-	case nmux.KindDatagram:
-		l.handleDatagram(ctx, st)
-		return
 	case nmux.KindStream:
 	default:
 		_ = st.Abort()
@@ -311,97 +307,6 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 		return
 	}
 	Relay(st, up)
-}
-
-func (l *Lair) handleDatagram(ctx context.Context, st *nmux.Stream) {
-	if !l.cfg.UDP {
-		_ = st.Abort()
-		return
-	}
-	pc, err := net.ListenPacket("udp", ":0")
-	if err != nil {
-		_ = st.Abort()
-		return
-	}
-	defer pc.Close()
-	var mu sync.Mutex
-	sent := map[netip.AddrPort]struct{}{}
-	note := func(ap netip.AddrPort) {
-		mu.Lock()
-		if len(sent) >= udpDestCap {
-			for k := range sent {
-				delete(sent, k)
-				break
-			}
-		}
-		sent[ap] = struct{}{}
-		mu.Unlock()
-	}
-	allowed := func(ap netip.AddrPort) bool {
-		mu.Lock()
-		_, ok := sent[ap]
-		mu.Unlock()
-		return ok
-	}
-	replyDone := make(chan struct{})
-	go func() {
-		defer close(replyDone)
-		buf := make([]byte, 0xffff)
-		for {
-			n, from, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			ua, ok := from.(*net.UDPAddr)
-			if !ok {
-				continue
-			}
-			ap := ua.AddrPort()
-			ip := ap.Addr().WithZone("").Unmap()
-			ap = netip.AddrPortFrom(ip, ap.Port())
-			if !allowed(ap) {
-				continue
-			}
-			d, err := protocol.EncodeDatagram(ip.String(), ap.Port(), buf[:n])
-			if err != nil {
-				continue
-			}
-			if len(d) > nmux.MaxDatagram {
-				continue
-			}
-			if err := st.WriteDatagram(d); err != nil {
-				return
-			}
-		}
-	}()
-	defer func() {
-		_ = pc.Close()
-		<-replyDone
-	}()
-	var resolvedMu sync.Mutex
-	resolved := map[string]netip.Addr{}
-	for {
-		_ = st.SetReadDeadline(time.Now().Add(l.cfg.UDPIdleTimeout.D()))
-		p, err := st.ReadDatagram()
-		if err != nil {
-			return
-		}
-		host, port, data, err := protocol.DecodeDatagram(p)
-		if err != nil || port == 0 {
-			continue
-		}
-		ip, ok := l.udpAddr(ctx, host, resolvedMu.Lock, resolvedMu.Unlock, resolved)
-		if !ok {
-			continue
-		}
-		if !l.cfg.AllowPrivate && blockedAddr(ip) {
-			continue
-		}
-		if _, err := pc.WriteTo(data, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))); err != nil {
-			continue
-		}
-		note(netip.AddrPortFrom(ip, port))
-	}
 }
 
 func (l *Lair) udpAddr(ctx context.Context, host string, lock, unlock func(), cache map[string]netip.Addr) (netip.Addr, bool) {
@@ -609,5 +514,3 @@ func (l *Lair) dialTarget(ctx context.Context, host string, port uint16) (net.Co
 	}
 	return nil, last
 }
-
-var _ = binary.BigEndian

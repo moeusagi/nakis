@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"math/rand"
 	"net"
 	"net/netip"
@@ -822,35 +821,6 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	<-ctlDone
 }
 
-type replyStream struct {
-	net.Conn
-	cli  *Kitten
-	once sync.Once
-	err  error
-}
-
-func (r *replyStream) Read(p []byte) (int, error) {
-	r.once.Do(func() { r.err = protocol.ReadReply(r.Conn) })
-	if r.err != nil {
-		return 0, r.err
-	}
-	return r.Conn.Read(p)
-}
-
-func (r *replyStream) CloseWrite() error {
-	if c, ok := r.Conn.(halfCloser); ok {
-		return c.CloseWrite()
-	}
-	return r.Conn.Close()
-}
-
-func (r *replyStream) Abort() error {
-	if a, ok := r.Conn.(aborter); ok {
-		return a.Abort()
-	}
-	return r.Conn.Close()
-}
-
 type hostPort struct{ host, port string }
 
 type scoreCard struct {
@@ -1112,8 +1082,6 @@ func congestion(name string, logger *slog.Logger) func(string, string, syscall.R
 		return nil
 	}
 }
-
-var _ = math.MaxInt
 
 func approach(cur, target int) int {
 	step := (target - cur) / 3
