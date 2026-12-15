@@ -65,7 +65,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.doh = doh.New(cfg.DoH)
+	l.doh = doh.NewWithFallback(cfg.DoH, cfg.DoHFallback)
 	l.names = resolver.NewNames(5*time.Second, dohLookup(l.doh))
 	l.muxOpts = serverMuxOptions(cfg)
 	for _, addr := range cfg.DoH {
@@ -289,14 +289,8 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 }
 
 func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
-	cost := int64(l.cfg.Window)
-	if cost < 64<<10 {
-		cost = 64 << 10
-	}
-	if cost > 4<<20 {
-		cost = 4 << 20
-	}
-	if l.streamMem.Add(cost) > 256<<20 {
+	cost := int64(l.cfg.MaxWindow)
+	if l.streamMem.Add(cost) > 512<<20 {
 		l.streamMem.Add(-cost)
 		_ = st.Abort()
 		return

@@ -23,36 +23,38 @@ type ECHKey struct {
 }
 
 type ClientConfig struct {
-	Listen     string   `json:"listen"`
-	Server     string   `json:"server"`
-	UUID       string   `json:"uuid"`
-	LogLevel   string   `json:"log_level"`
-	SNI        string   `json:"sni"`
-	TLSPins    []string `json:"tls_pins"`
-	ECHConfig  string   `json:"ech_config"`
-	DoH        []string `json:"doh"`
-	MaxStreams int      `json:"max_streams"`
-	Window     int      `json:"window"`
-	MaxWindow  int      `json:"max_window"`
-	SendPack   int      `json:"send_pack"`
-	SendTail   int      `json:"send_tail"`
-	ShapeUp    [][2]int `json:"shape_up"`
+	Listen      string   `json:"listen"`
+	Server      string   `json:"server"`
+	UUID        string   `json:"uuid"`
+	LogLevel    string   `json:"log_level"`
+	SNI         string   `json:"sni"`
+	TLSPins     []string `json:"tls_pins"`
+	ECHConfig   string   `json:"ech_config"`
+	DoH         []string `json:"doh"`
+	DoHFallback bool     `json:"doh_fallback"`
+	MaxStreams  int      `json:"max_streams"`
+	Window      int      `json:"window"`
+	MaxWindow   int      `json:"max_window"`
+	SendPack    int      `json:"send_pack"`
+	SendTail    int      `json:"send_tail"`
+	ShapeUp     [][2]int `json:"shape_up"`
 }
 
 type ServerConfig struct {
-	Listen     string   `json:"listen"`
-	UUID       string   `json:"uuid"`
-	DoH        []string `json:"doh"`
-	LogLevel   string   `json:"log_level"`
-	TLSCert    string   `json:"tls_cert"`
-	TLSKey     string   `json:"tls_key"`
-	ECHKeys    []ECHKey `json:"ech_keys"`
-	MaxStreams int      `json:"max_streams"`
-	Window     int      `json:"window"`
-	MaxWindow  int      `json:"max_window"`
-	SendPack   int      `json:"send_pack"`
-	SendTail   int      `json:"send_tail"`
-	ShapeUp    [][2]int `json:"shape_up"`
+	Listen      string   `json:"listen"`
+	UUID        string   `json:"uuid"`
+	DoH         []string `json:"doh"`
+	DoHFallback bool     `json:"doh_fallback"`
+	LogLevel    string   `json:"log_level"`
+	TLSCert     string   `json:"tls_cert"`
+	TLSKey      string   `json:"tls_key"`
+	ECHKeys     []ECHKey `json:"ech_keys"`
+	MaxStreams  int      `json:"max_streams"`
+	Window      int      `json:"window"`
+	MaxWindow   int      `json:"max_window"`
+	SendPack    int      `json:"send_pack"`
+	SendTail    int      `json:"send_tail"`
+	ShapeUp     [][2]int `json:"shape_up"`
 }
 
 func DefaultClient() ClientConfig {

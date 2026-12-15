@@ -122,6 +122,8 @@ func (c *controller) plan(in Input) Plan {
 	if dec.Delay > 0 {
 		c.delay = durationEWMA(c.delay, dec.Delay, 4)
 	}
+	c.pickMode(in)
+	c.adjust(in)
 	p := Plan{
 		Delay: 0,
 		Batch: c.batch,
@@ -139,7 +141,7 @@ func (c *controller) plan(in Input) Plan {
 	if in.Queued <= 0 {
 		return p
 	}
-	p.Delay = c.delay
+	p.Delay = c.delayFor(in)
 	if in.Gap >= c.lull && c.lull > 0 {
 		p.Delay = 0
 	}
@@ -152,7 +154,12 @@ func (c *controller) plan(in Input) Plan {
 	if in.Queued < p.Batch {
 		p.Batch = clampInt(in.Queued, 2048, p.Batch)
 	}
-	p.Frame = clampInt(c.frame, c.opt.MinFrame, c.opt.MaxFrame)
+	if c.mode == ModeBulk {
+		p.Frame = c.opt.MaxFrame
+	} else if in.Streams > 0 {
+		want := in.Queued / max(in.Streams, 1)
+		p.Frame = clampInt(want, c.opt.MinFrame, c.frame)
+	}
 	p.Frame = clampInt(p.Frame, c.opt.MinFrame, c.opt.MaxFrame)
 	if p.Batch > c.opt.CeilBatch {
 		p.Batch = c.opt.CeilBatch

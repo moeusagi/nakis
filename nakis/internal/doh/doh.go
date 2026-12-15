@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -40,11 +41,12 @@ const (
 var errNoAddr = errors.New("doh: no address")
 
 type Resolver struct {
-	servers []string
-	hc      *http.Client
-	best    atomic.Int32
-	mu      sync.Mutex
-	cache   map[string]*entry
+	servers  []string
+	fallback bool
+	hc       *http.Client
+	best     atomic.Int32
+	mu       sync.Mutex
+	cache    map[string]*entry
 }
 
 type entry struct {
@@ -58,8 +60,7 @@ func New(servers []string) *Resolver {
 	if len(servers) == 0 {
 		servers = Servers
 	}
-	t := &http.Transport{ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 1, IdleConnTimeout: 2 * time.Minute, TLSHandshakeTimeout: queryTimeout}
-	return &Resolver{servers: servers, hc: &http.Client{Transport: t, Timeout: queryTimeout}, cache: make(map[string]*entry)}
+	return NewWithFallback(servers, false)
 }
 
 func (r *Resolver) Lookup(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -184,6 +185,10 @@ func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
 		return answer{ips, ttl}, nil
 	}, nil)
 	if err != nil {
+		if r.fallback {
+			ips, serr := system(ctx, host)
+			return ips, serr, time.Now().Add(failTTL)
+		}
 		return nil, err, time.Now().Add(failTTL)
 	}
 	return a.ips, nil, time.Now().Add(min(max(a.ttl, minTTL), maxTTL))
@@ -199,6 +204,11 @@ func (r *Resolver) query(ctx context.Context, s int, host string) ([]netip.Addr,
 	ch := make(chan one, 2)
 	for _, qt := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
 		go func(qt dnsmessage.Type) {
+			defer func() {
+				if r := recover(); r != nil {
+					ch <- one{err: fmt.Errorf("doh panic: %v", r)}
+				}
+			}()
 			ips, ttl, rc, err := r.queryType(ctx, s, host, qt)
 			ch <- one{ips, ttl, rc, err}
 		}(qt)
@@ -345,4 +355,12 @@ func (r *Resolver) Dial(ctx context.Context, network, address string) (net.Conn,
 	return race.First(ctx, len(ips), dialStagger, func(ctx context.Context, i int) (net.Conn, error) {
 		return d.DialContext(ctx, network, net.JoinHostPort(ips[i].String(), port))
 	}, func(c net.Conn) { c.Close() })
+}
+
+func NewWithFallback(servers []string, fallback bool) *Resolver {
+	if len(servers) == 0 {
+		servers = Servers
+	}
+	t := &http.Transport{ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 1, IdleConnTimeout: 2 * time.Minute, TLSHandshakeTimeout: queryTimeout}
+	return &Resolver{servers: servers, fallback: fallback, hc: &http.Client{Transport: t, Timeout: queryTimeout}, cache: make(map[string]*entry)}
 }

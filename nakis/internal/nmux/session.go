@@ -581,7 +581,7 @@ func (s *Session) sendPing(now int64) uint64 {
 	var p [16]byte
 	binary.BigEndian.PutUint64(p[:8], seq)
 	binary.BigEndian.PutUint64(p[8:], uint64(now))
-	if s.closing.Load() != 0 {
+	if s.closing.Load() != 0 && s.closingSeq.Load() == 0 {
 		s.closingSeq.Store(seq)
 	}
 	s.control(framePing, 0, p[:], nil)
