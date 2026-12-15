@@ -126,19 +126,19 @@ validate() {
 
 # ---------------------------------------------------------------- 设置 ----
 
-KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP DOH_FALLBACK)
+KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
 
 set_defaults() {
   HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; UUID=; NODE_NAME=nakis
   TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
-  DOH=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=1048576; MAX_WINDOW=33554432; SEND_PACK=20000; SEND_TAIL=512; SHAPE_UP=[]; DOH_FALLBACK=false
+  DOH=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=1048576; MAX_WINDOW=33554432; SEND_PACK=20000; SEND_TAIL=512; SHAPE_UP=[]
 }
 
 kind_of() {
   case "$1" in
     HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; UUID) echo uuid ;;
     NODE_NAME) echo name ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
-    ECH) echo bit ;; DOH) echo doh ;; DOH_FALLBACK) echo bool ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65535 ;; SHAPE_UP) echo raw ;;
+    ECH) echo bit ;; DOH) echo doh ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65535 ;; SHAPE_UP) echo raw ;;
     LOG_LEVEL) echo level ;;
   esac
 }
@@ -1066,7 +1066,6 @@ wizard() {
   prompt SEND_PACK "聚包批次上限字节数" "" adv
   prompt SEND_TAIL "尾包合并阈值" "" adv
   prompt SHAPE_UP "前 8 包长度范围 JSON（如 [[120,300],...]）" opt adv
-  prompt DOH_FALLBACK "DoH 失败时是否回退系统 DNS（true/false）" "" adv
 }
 
 main "$@"

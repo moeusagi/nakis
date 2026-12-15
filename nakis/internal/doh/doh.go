@@ -57,10 +57,19 @@ type entry struct {
 }
 
 func New(servers []string) *Resolver {
+	return newResolver(servers, false)
+}
+
+func NewWithSystemFallback(servers []string) *Resolver {
+	return newResolver(servers, true)
+}
+
+func newResolver(servers []string, fallback bool) *Resolver {
 	if len(servers) == 0 {
 		servers = Servers
 	}
-	return NewWithFallback(servers, false)
+	t := &http.Transport{ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 1, IdleConnTimeout: 2 * time.Minute, TLSHandshakeTimeout: queryTimeout}
+	return &Resolver{servers: servers, fallback: fallback, hc: &http.Client{Transport: t, Timeout: queryTimeout}, cache: make(map[string]*entry)}
 }
 
 func (r *Resolver) Lookup(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -355,12 +364,4 @@ func (r *Resolver) Dial(ctx context.Context, network, address string) (net.Conn,
 	return race.First(ctx, len(ips), dialStagger, func(ctx context.Context, i int) (net.Conn, error) {
 		return d.DialContext(ctx, network, net.JoinHostPort(ips[i].String(), port))
 	}, func(c net.Conn) { c.Close() })
-}
-
-func NewWithFallback(servers []string, fallback bool) *Resolver {
-	if len(servers) == 0 {
-		servers = Servers
-	}
-	t := &http.Transport{ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 1, IdleConnTimeout: 2 * time.Minute, TLSHandshakeTimeout: queryTimeout}
-	return &Resolver{servers: servers, fallback: fallback, hc: &http.Client{Transport: t, Timeout: queryTimeout}, cache: make(map[string]*entry)}
 }

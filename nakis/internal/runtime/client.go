@@ -370,7 +370,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		tlsCfg:    tlsCfg,
 		handshake: handshakeTimeoutDefault,
 		step:      raceStep,
-		dns:       resolver.NewNames(5*time.Second, dohLookup(doh.NewWithFallback(cfg.DoH, cfg.DoHFallback))),
+		dns:       resolver.NewNames(5*time.Second, dohLookup(doh.New(cfg.DoH))),
 		spare: func(c *carrier) {
 			if !k.pool.add(c) {
 				_ = c.sess.Close()
