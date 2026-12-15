@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +70,9 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]netip.Addr, error
 	if r == nil || !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") {
 		return system(ctx, host)
 	}
+	if ips := hostsLookup(host); len(ips) > 0 {
+		return ips, nil
+	}
 	r.mu.Lock()
 	e := r.cache[host]
 	if e == nil || closed(e.done) && time.Now().After(e.expires) {
@@ -125,11 +129,38 @@ func (r *Resolver) store(host string, e *entry) {
 }
 
 func system(ctx context.Context, host string) ([]netip.Addr, error) {
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	for i, ip := range ips {
 		ips[i] = ip.Unmap()
 	}
 	return ips, err
+}
+
+func hostsLookup(host string) []netip.Addr {
+	data, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		return nil
+	}
+	var out []netip.Addr
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		ip, err := netip.ParseAddr(fields[0])
+		if err != nil {
+			continue
+		}
+		for _, name := range fields[1:] {
+			if strings.EqualFold(strings.TrimSuffix(name, "."), host) {
+				out = append(out, ip.Unmap())
+			}
+		}
+	}
+	return out
 }
 
 func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
@@ -146,6 +177,9 @@ func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
 		if err != nil {
 			return answer{}, err
 		}
+		if len(ips) == 0 {
+			return answer{}, errNoAddr
+		}
 		r.best.Store(int32(s))
 		return answer{ips, ttl}, nil
 	}, nil)
@@ -153,74 +187,148 @@ func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
 		ips, err := system(ctx, host)
 		return ips, err, time.Now().Add(failTTL)
 	}
-	if len(a.ips) == 0 {
-		return nil, errNoAddr, time.Now().Add(failTTL)
-	}
 	return a.ips, nil, time.Now().Add(min(max(a.ttl, minTTL), maxTTL))
 }
 
 func (r *Resolver) query(ctx context.Context, s int, host string) ([]netip.Addr, time.Duration, error) {
+	type one struct {
+		ips []netip.Addr
+		ttl time.Duration
+		rc  string
+		err error
+	}
+	ch := make(chan one, 2)
+	for _, qt := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
+		go func(qt dnsmessage.Type) {
+			ips, ttl, rc, err := r.queryType(ctx, s, host, qt)
+			ch <- one{ips, ttl, rc, err}
+		}(qt)
+	}
+	var out []netip.Addr
+	seen := map[netip.Addr]bool{}
+	var ttl time.Duration
+	var lastErr error
+	notFound := 0
+	ok := 0
+	for i := 0; i < 2; i++ {
+		o := <-ch
+		if o.err != nil {
+			lastErr = o.err
+			continue
+		}
+		if o.rc == "NXDOMAIN" {
+			notFound++
+			continue
+		}
+		ok++
+		for _, ip := range o.ips {
+			if !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
+			}
+		}
+		if o.ttl > 0 && (ttl == 0 || o.ttl < ttl) {
+			ttl = o.ttl
+		}
+	}
+	if len(out) == 0 {
+		if notFound == 2 {
+			return nil, 0, errors.New("doh: NXDOMAIN")
+		}
+		if lastErr != nil {
+			return nil, 0, lastErr
+		}
+		if ok > 0 {
+			return nil, 0, errNoAddr
+		}
+		return nil, 0, errors.New("doh: empty answer")
+	}
+	return out, ttl, nil
+}
+
+func (r *Resolver) queryType(ctx context.Context, s int, host string, qt dnsmessage.Type) ([]netip.Addr, time.Duration, string, error) {
 	name, err := dnsmessage.NewName(host + ".")
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	pad := (padBlock - (12+len(host)+2+4+11+4)%padBlock) % padBlock
 	var opt dnsmessage.ResourceHeader
 	opt.SetEDNS0(1232, dnsmessage.RCodeSuccess, false)
 	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{RecursionDesired: true})
 	b.StartQuestions()
-	b.Question(dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+	b.Question(dnsmessage.Question{Name: name, Type: qt, Class: dnsmessage.ClassINET})
 	b.StartAdditionals()
 	b.OPTResource(opt, dnsmessage.OPTResource{Options: []dnsmessage.Option{{Code: 12, Data: make([]byte, pad)}}})
 	msg, err := b.Finish()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.servers[s]+"?dns="+base64.RawURLEncoding.EncodeToString(msg), nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	req.Header.Set("Accept", "application/dns-message")
 	resp, err := r.hc.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, errors.New("doh: " + resp.Status)
+		return nil, 0, "", errors.New("doh: " + resp.Status)
 	}
 	var p dnsmessage.Parser
 	h, err := p.Start(body)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
-	if h.RCode != dnsmessage.RCodeSuccess && h.RCode != dnsmessage.RCodeNameError {
-		return nil, 0, errors.New("doh: " + h.RCode.String())
+	if !h.Response || h.ID != 0 {
+		return nil, 0, "", errors.New("doh: bad response header")
 	}
-	p.SkipAllQuestions()
+	if h.RCode == dnsmessage.RCodeNameError {
+		return nil, 0, "NXDOMAIN", nil
+	}
+	if h.RCode != dnsmessage.RCodeSuccess {
+		return nil, 0, "", errors.New("doh: " + h.RCode.String())
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return nil, 0, "", err
+	}
 	var ips []netip.Addr
 	ttl := maxTTL
 	for {
 		rh, err := p.AnswerHeader()
 		if err != nil {
-			break
+			if errors.Is(err, dnsmessage.ErrSectionDone) {
+				break
+			}
+			return nil, 0, "", err
 		}
-		if rh.Type != dnsmessage.TypeA {
-			p.SkipAnswer()
+		if rh.Type != qt {
+			if err := p.SkipAnswer(); err != nil {
+				return nil, 0, "", err
+			}
 			continue
 		}
-		a, err := p.AResource()
-		if err != nil {
-			break
+		if qt == dnsmessage.TypeA {
+			a, err := p.AResource()
+			if err != nil {
+				return nil, 0, "", err
+			}
+			ips = append(ips, netip.AddrFrom4(a.A))
+		} else {
+			a, err := p.AAAAResource()
+			if err != nil {
+				return nil, 0, "", err
+			}
+			ips = append(ips, netip.AddrFrom16(a.AAAA))
 		}
-		ips = append(ips, netip.AddrFrom4(a.A))
 		ttl = min(ttl, time.Duration(rh.TTL)*time.Second)
 	}
-	return ips, ttl, nil
+	return ips, ttl, "", nil
 }
 
 const KeepAlive = 5 * time.Minute
@@ -234,7 +342,7 @@ func (r *Resolver) Dial(ctx context.Context, network, address string) (net.Conn,
 	if err != nil {
 		return nil, err
 	}
-	d := net.Dialer{KeepAlive: KeepAlive}
+	d := net.Dialer{KeepAlive: KeepAlive, Timeout: 10 * time.Second}
 	return race.First(ctx, len(ips), dialStagger, func(ctx context.Context, i int) (net.Conn, error) {
 		return d.DialContext(ctx, network, net.JoinHostPort(ips[i].String(), port))
 	}, func(c net.Conn) { c.Close() })

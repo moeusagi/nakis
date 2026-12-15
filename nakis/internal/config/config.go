@@ -221,6 +221,9 @@ func (c *ClientConfig) Tidy() error {
 	if err := checkShape(c.ShapeUp); err != nil {
 		return err
 	}
+	if err := checkDoH(c.DoH); err != nil {
+		return err
+	}
 	_, err = ParseLevel(c.LogLevel)
 	return err
 }
@@ -242,6 +245,9 @@ func (s *ServerConfig) Tidy() error {
 	s.SendPack = clampInt(s.SendPack, 1024, 65535)
 	s.SendTail = clampInt(s.SendTail, 0, s.SendPack-1)
 	if err := checkShape(s.ShapeUp); err != nil {
+		return err
+	}
+	if err := checkDoH(s.DoH); err != nil {
 		return err
 	}
 	if s.TLSCert == "" || s.TLSKey == "" {
@@ -282,6 +288,15 @@ func checkShape(plan [][2]int) error {
 	for _, r := range plan {
 		if r[0] < 1 || r[1] < r[0] || r[1] > 16382 {
 			return errors.New("shape_up range invalid")
+		}
+	}
+	return nil
+}
+
+func checkDoH(list []string) error {
+	for _, s := range list {
+		if !strings.HasPrefix(s, "https://") || len(s) <= len("https://") {
+			return errors.New("doh must be https:// URLs")
 		}
 	}
 	return nil

@@ -33,16 +33,17 @@ const (
 type connMark struct{ busy atomic.Int32 }
 
 type Lair struct {
-	cfg     config.ServerConfig
-	id      []byte
-	uotMem  atomic.Int64
-	slots   chan struct{}
-	hsSlots chan struct{}
-	names   *resolver.NameCache
-	logger  *slog.Logger
-	doh     *doh.Resolver
-	tlsCfg  *tls.Config
-	muxOpts nmux.Options
+	cfg       config.ServerConfig
+	id        []byte
+	uotMem    atomic.Int64
+	streamMem atomic.Int64
+	slots     chan struct{}
+	hsSlots   chan struct{}
+	names     *resolver.NameCache
+	logger    *slog.Logger
+	doh       *doh.Resolver
+	tlsCfg    *tls.Config
+	muxOpts   nmux.Options
 
 	mu       sync.Mutex
 	conns    map[net.Conn]*connMark
@@ -288,6 +289,19 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 }
 
 func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
+	cost := int64(l.cfg.Window)
+	if cost < 64<<10 {
+		cost = 64 << 10
+	}
+	if cost > 4<<20 {
+		cost = 4 << 20
+	}
+	if l.streamMem.Add(cost) > 256<<20 {
+		l.streamMem.Add(-cost)
+		_ = st.Abort()
+		return
+	}
+	defer l.streamMem.Add(-cost)
 	defer st.Close()
 	switch st.Kind() {
 	case nmux.KindStream:
@@ -398,28 +412,15 @@ func errnoOf(err error) byte {
 	return 0
 }
 
-var errPrivate = errors.New("target address is private; set allow_private to permit it")
+var errPrivate = errors.New("target address is private")
 
 var blockedNets = func() []netip.Prefix {
 	var out []netip.Prefix
-	for _, s := range []string{"0.0.0.0/8", "fec0::/10", "100.64.0.0/10"} {
+	for _, s := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "fec0::/10", "2001:db8::/32", "64:ff9b:1::/48", "2002::/16", "2001::/32"} {
 		out = append(out, netip.MustParsePrefix(s))
 	}
 	return out
 }()
-
-var nat64 = netip.MustParsePrefix("64:ff9b::/96")
-
-func isPrivate(host string) bool {
-	if i := strings.IndexByte(host, '%'); i >= 0 {
-		host = host[:i]
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return true
-	}
-	return blockedAddr(addr)
-}
 
 func blockedAddr(addr netip.Addr) bool {
 	addr = addr.WithZone("").Unmap()
@@ -526,4 +527,17 @@ func (l *Lair) dialTarget(ctx context.Context, host string, port uint16) (net.Co
 		last = r.err
 	}
 	return nil, last
+}
+
+var nat64 = netip.MustParsePrefix("64:ff9b::/96")
+
+func isPrivate(host string) bool {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return true
+	}
+	return blockedAddr(addr)
 }

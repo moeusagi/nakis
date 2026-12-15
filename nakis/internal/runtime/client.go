@@ -194,7 +194,7 @@ func (p *furPool) counts() (total, idle int) {
 			continue
 		}
 		live = append(live, c)
-		if c.sess.NumStreams() == 0 {
+		if c.sess.NumStreams() == 0 && c.reserved.Load() == 0 {
 			idle++
 		}
 	}
@@ -213,7 +213,7 @@ func (p *furPool) sweep(maxAge time.Duration, keepIdle int) {
 			continue
 		}
 		live = append(live, c)
-		if c.sess.NumStreams() == 0 && now.Sub(c.opened) > maxAge {
+		if c.sess.NumStreams() == 0 && c.reserved.Load() == 0 && now.Sub(c.opened) > maxAge {
 			old = append(old, c)
 		}
 	}
@@ -832,6 +832,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	}
 	_ = app.Close()
 	_ = relay.Close()
+	_ = st.Abort()
 	<-upDone
 	_ = st.CloseWrite()
 	_ = st.Close()
@@ -1183,7 +1184,7 @@ func (k *Kitten) babysit(c *carrier) {
 				c.sess.PingNow()
 			}
 			info := c.sess.Info()
-			if info.Streams == 0 && info.Idle > 55*time.Second {
+			if info.Streams == 0 && c.reserved.Load() == 0 && info.Idle > 55*time.Second {
 				k.pool.drop(c)
 				return
 			}

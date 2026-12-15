@@ -5,7 +5,6 @@ import (
 	"time"
 )
 
-// deadline is a channel that is closed once a settable time passes.
 type deadline struct {
 	mu    sync.Mutex
 	timer *time.Timer
@@ -16,7 +15,7 @@ func (d *deadline) set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.timer != nil && !d.timer.Stop() {
-		<-d.done // the timer fired; wait until it has closed done
+		<-d.done
 	}
 	d.timer = nil
 	if d.done == nil || isClosed(d.done) {

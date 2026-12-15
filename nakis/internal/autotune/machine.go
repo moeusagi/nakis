@@ -266,4 +266,8 @@ func (m *Machine) Events() []Event {
 	return out
 }
 
-func (m *Machine) Recovery() bool { return m.state == Recover || m.state == Probe }
+func (m *Machine) Recovery() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state == Recover || m.state == Probe
+}

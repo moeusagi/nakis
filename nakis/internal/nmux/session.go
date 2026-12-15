@@ -532,7 +532,7 @@ func (s *Session) keepalive() {
 
 func (s *Session) check(now int64) {
 	recv, pinged := s.lastRecv.Load(), s.pinged.Load()
-	if pinged > recv && now-pinged > int64(s.pongTimeout) {
+	if pinged > recv && now-pinged > int64(s.pongTimeout) && s.lastRecv.Load() == recv {
 		s.fail(errSilent)
 		return
 	}
@@ -581,6 +581,9 @@ func (s *Session) sendPing(now int64) uint64 {
 	var p [16]byte
 	binary.BigEndian.PutUint64(p[:8], seq)
 	binary.BigEndian.PutUint64(p[8:], uint64(now))
+	if s.closing.Load() != 0 {
+		s.closingSeq.Store(seq)
+	}
 	s.control(framePing, 0, p[:], nil)
 	return seq
 }

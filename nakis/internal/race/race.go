@@ -3,6 +3,7 @@ package race
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -35,7 +36,16 @@ func First[T any](ctx context.Context, n int, stagger time.Duration, fn func(con
 					return
 				}
 			}
-			v, err := fn(rctx, i)
+			var v T
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						err = fmt.Errorf("race panic: %v", r)
+					}
+				}()
+				v, err = fn(rctx, i)
+			}()
 			ch <- struct {
 				v   T
 				err error

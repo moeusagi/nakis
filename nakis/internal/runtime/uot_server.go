@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	uotStreamCost = 160 << 10
+	uotStreamCost = 256 << 10
 	uotBudget     = 64 << 20
 )
 

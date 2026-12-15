@@ -112,8 +112,10 @@ validate() {
             while IFS= read -r h; do validate host "$h" || return 1; done < <(tr ',' '\n' <<<"$v") ;;
     doh)    local d; while IFS= read -r d; do
               [ -n "$d" ] || return 1
-              [[ "$d" =~ ^[0-9A-Fa-f:.]+$ ]] || [[ "$d" =~ ^\[[0-9A-Fa-f:.]+\]:[0-9]+$ ]] || [[ "$d" =~ ^[0-9.]+:[0-9]+$ ]] || return 1
-            done < <(tr ',' '\n' <<<"$v") ;;
+              [[ "$d" =~ ^https://[^[:space:]]+$ ]] || return 1
+            done < <(tr ',' '
+' <<<"$v") ;;
+    raw)    return 0 ;;
     bind)   [[ "$v" =~ ^[0-9A-Fa-f:.]+$ ]] ;;
     name)   [ "${#v}" -le 60 ] && [[ "$v" != *[\"\\\&\#\?%\$\`]* ]] && [[ "$v" =~ ^[^[:cntrl:]]+$ ]] ;;
     tls)    [ "$v" = self ] || [ "$v" = own ] ;;
@@ -184,7 +186,7 @@ prompt() {
   kind=$(kind_of "$key"); env="NAKIS_$key"; cur=${!key}
   if [ -n "${!env+x}" ]; then
     val=${!env}
-    case "$kind" in hosts|dns) val=${val// /} ;; esac
+    case "$kind" in hosts|doh) val=${val// /} ;; esac
     if [ -z "$val" ] && [ "$opt" = opt ]; then printf -v "$key" '%s' ""; return 0; fi
     validate "$kind" "$val" || die "环境变量 $env 不合法：$val"
     printf -v "$key" '%s' "$val"; return 0
@@ -197,7 +199,7 @@ prompt() {
     val=${val#"${val%%[![:space:]]*}"}; val=${val%"${val##*[![:space:]]}"}
     if [ -z "$val" ]; then val=$cur; fi
     if [ "$val" = - ]; then val=; fi
-    case "$kind" in hosts|dns) val=${val// /} ;; esac
+    case "$kind" in hosts|doh) val=${val// /} ;; esac
     if [ -z "$val" ]; then
       if [ "$opt" = opt ]; then printf -v "$key" '%s' ""; return 0; fi
       warn "这一项不能为空"; continue
@@ -470,7 +472,7 @@ make_ech() {
 render_server_json() {
   local listen=$BIND doh= first=1 d ech_json=
   if [ "$ECH" = 1 ]; then
-    ech_json=$(cat "$CONF/ech_keys.json" 2>/dev/null) && [ -n "$ech_json" ] || { warn "读不到 ECH 密钥：$CONF/ech_keys.json"; return 1; }
+    ech_json=$(cat "$CONF/ech_keys.json" 2>/dev/null) && [ -n "$ech_json" ] || { warn "read ech_keys failed"; return 1; }
   fi
   [[ "$listen" == *:* ]] && listen="[$listen]"
   listen="$listen:$PORT"
@@ -484,8 +486,14 @@ render_server_json() {
     echo "{"
     echo "  \"listen\": \"$listen\","
     echo "  \"uuid\": \"$UUID\","
-    echo "  \"dns\": [$dns],"
+    echo "  \"doh\": [$doh],"
     echo "  \"log_level\": \"$LOG_LEVEL\","
+    echo "  \"max_streams\": $MAX_STREAMS,"
+    echo "  \"window\": $WINDOW,"
+    echo "  \"max_window\": $MAX_WINDOW,"
+    echo "  \"send_pack\": $SEND_PACK,"
+    echo "  \"send_tail\": $SEND_TAIL,"
+    echo "  \"shape_up\": ${SHAPE_UP:-[]},"
     echo "  \"tls_cert\": \"$CONF/cert.pem\","
     echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
     if [ "$ECH" = 1 ]; then echo "  \"ech_keys\": $ech_json"; fi
