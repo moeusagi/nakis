@@ -1058,7 +1058,7 @@ wizard() {
   echo
   echo "${C_B}—— 高级参数 ——${C_0}"
   prompt BIND "监听地址（0.0.0.0 = 所有 IPv4；:: = 所有地址）" "" adv
-  prompt DOH "解析目标域名用的 DOH 服务器（逗号分隔，留空 = 系统默认）" opt adv
+  prompt DOH \"解析目标域名用的 DoH 服务器（逗号分隔 https:// URL，留空 = 内置 DoH）\" opt adv
   prompt LOG_LEVEL "日志级别（debug / info / warn / error）" "" adv
   prompt MAX_STREAMS "每条 carrier 最大并发流数" "" adv
   prompt WINDOW "单流初始窗口字节数" "" adv
