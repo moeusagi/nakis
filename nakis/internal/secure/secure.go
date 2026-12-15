@@ -52,7 +52,7 @@ func normalizePin(p string) (string, error) {
 func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 	cfg := &tls.Config{
 		ServerName:                  o.ServerName,
-		MinVersion:                  tls.VersionTLS12,
+		MinVersion:                  tls.VersionTLS13,
 		NextProtos:                  []string{"h2", "http/1.1"},
 		DynamicRecordSizingDisabled: true,
 		ClientSessionCache:          tls.NewLRUClientSessionCache(64),

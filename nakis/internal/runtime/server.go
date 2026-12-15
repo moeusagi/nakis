@@ -1,37 +1,47 @@
 package runtime
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	. "github.com/n-yarvex/nakis/internal/config"
-	. "github.com/n-yarvex/nakis/internal/protocol"
-	. "github.com/n-yarvex/nakis/internal/resolver"
-	. "github.com/n-yarvex/nakis/internal/secure"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/config"
+	"github.com/n-yarvex/nakis/internal/nmux"
+	"github.com/n-yarvex/nakis/internal/protocol"
+	"github.com/n-yarvex/nakis/internal/resolver"
+	"github.com/n-yarvex/nakis/internal/secure"
 )
 
+const (
+	forceWait   = 5 * time.Second
+	dialWidth   = 4
+	dialStagger = 120 * time.Millisecond
+	udpDestCap  = 4096
+)
+
+type connMark struct{ busy atomic.Int32 }
+
 type Lair struct {
-	cfg      ServerConfig
-	guard    *Guard
-	skewNote atomic.Bool
-	turnNote atomic.Bool
-	turned   atomic.Int64
+	cfg      config.ServerConfig
+	id       []byte
+	guard    bool
 	slots    chan struct{}
-	names    *NameCache
+	names    *resolver.NameCache
 	logger   *slog.Logger
-	resolver *DNSPool
+	resolver *resolver.DNSPool
 	tlsCfg   *tls.Config
 
 	mu      sync.Mutex
@@ -40,55 +50,34 @@ type Lair struct {
 	wg      sync.WaitGroup
 }
 
-type connMark struct{ busy atomic.Bool }
-
-func NewLair(cfg ServerConfig, logger *slog.Logger) (*Lair, error) {
-	id, err := ParseUUID(cfg.UUID)
+func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
+	id, err := protocol.ParseUUID(cfg.UUID)
 	if err != nil {
 		return nil, err
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	l := &Lair{cfg: cfg, guard: NewGuard(id), slots: make(chan struct{}, cfg.MaxConns), logger: logger, conns: map[net.Conn]*connMark{}}
-	if cfg.TLS {
-		l.tlsCfg, err = TLSServerConfig(ServerOptions{
-			CertFile: cfg.TLSCert,
-			KeyFile:  cfg.TLSKey,
-			ECHKeys:  cfg.ECHKeys,
-		})
-		if err != nil {
-			return nil, err
-		}
+	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, cfg.MaxConns), logger: logger, conns: map[net.Conn]*connMark{}}
+	l.tlsCfg, err = secure.TLSServerConfig(secure.ServerOptions{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
+	if err != nil {
+		return nil, err
 	}
-	l.resolver = NewDNSPool(cfg.DNS)
+	l.resolver = resolver.NewDNSPool(cfg.DNS)
 	lookup := net.DefaultResolver.LookupIPAddr
 	if l.resolver != nil {
 		lookup = l.resolver.LookupIPAddr
 	}
-	l.names = NewNames(60*time.Second, lookup)
+	l.names = resolver.NewNames(60*time.Second, lookup)
 	for _, addr := range cfg.DNS {
-		logger.Info("looking up target names through " + addr)
+		logger.Info("looking up targets through " + addr)
 	}
-	logger.Info("server ready",
-		"listen", cfg.Listen,
-		"tls", cfg.TLS,
-		"ech_keys", len(cfg.ECHKeys),
-		"send_pack", cfg.SendPack,
-		"send_tail", cfg.SendTail,
-		"send_quiet", cfg.SendQuiet,
-		"merge_pack", cfg.MergePack,
-		"max_queue", cfg.MaxQueue,
-	)
+	logger.Info("server ready", "listen", cfg.Listen, "tls", cfg.TLS, "ech_keys", len(cfg.ECHKeys), "max_streams", cfg.MaxStreams)
 	return l, nil
 }
 
-func (l *Lair) warnCongestion(err error) {
-	l.logger.Warn("couldn't switch the congestion control, carrying on with the system default", "wanted", l.cfg.Congestion, "err", err)
-}
-
 func (l *Lair) ListenAndServe(ctx context.Context) error {
-	lc := net.ListenConfig{Control: Congestion(l.cfg.Congestion, l.warnCongestion)}
+	lc := net.ListenConfig{Control: congestion(l.cfg.Congestion, l.logger)}
 	ln, err := lc.Listen(ctx, "tcp", l.cfg.Listen)
 	if err != nil {
 		return err
@@ -96,14 +85,13 @@ func (l *Lair) ListenAndServe(ctx context.Context) error {
 	return l.Serve(ctx, ln)
 }
 
-func (l *Lair) track(c net.Conn, busy bool) (*connMark, bool) {
+func (l *Lair) track(c net.Conn) (*connMark, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closing {
 		return nil, false
 	}
 	m := &connMark{}
-	m.busy.Store(busy)
 	l.conns[c] = m
 	return m, true
 }
@@ -114,15 +102,6 @@ func (l *Lair) untrack(c net.Conn) {
 	l.mu.Unlock()
 }
 
-func (l *Lair) markOf(c net.Conn) *connMark {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if m := l.conns[c]; m != nil {
-		return m
-	}
-	return &connMark{}
-}
-
 func (l *Lair) Serve(ctx context.Context, ln net.Listener) error {
 	l.logger.Info("listening for tunnels", "addr", ln.Addr().String())
 	go func() {
@@ -130,11 +109,9 @@ func (l *Lair) Serve(ctx context.Context, ln net.Listener) error {
 		_ = ln.Close()
 	}()
 	defer l.drainAll()
-
 	var pause acceptPause
-	var lastWarn time.Time
 	for {
-		conn, err := ln.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -145,40 +122,34 @@ func (l *Lair) Serve(ctx context.Context, ln net.Listener) error {
 				}
 				return err
 			}
-			if time.Since(lastWarn) > 10*time.Second {
-				lastWarn = time.Now()
-				l.logger.Warn("accept is failing, will keep trying with a growing pause", "err", err)
-			}
 			continue
 		}
 		pause.reset()
-		if tc, ok := conn.(*net.TCPConn); ok {
+		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetKeepAlive(true)
 			_ = tc.SetKeepAlivePeriod(l.cfg.Keepalive.D())
 		}
 		select {
 		case l.slots <- struct{}{}:
 		default:
-			l.logger.Warn(fmt.Sprintf("already at the limit of %d connections, dropping new ones until some finish", l.cfg.MaxConns))
-			_ = conn.Close()
+			_ = c.Close()
 			continue
 		}
-		if _, ok := l.track(conn, false); !ok {
+		mark, ok := l.track(c)
+		if !ok {
 			<-l.slots
-			_ = conn.Close()
+			_ = c.Close()
 			continue
 		}
 		l.wg.Add(1)
 		go func() {
 			defer l.wg.Done()
-			defer l.untrack(conn)
+			defer l.untrack(c)
 			defer func() { <-l.slots }()
-			l.handleConn(ctx, conn)
+			l.handleConn(ctx, c, mark)
 		}()
 	}
 }
-
-const forceWait = 5 * time.Second
 
 func (l *Lair) closeConns(onlyIdle bool) {
 	l.mu.Lock()
@@ -187,7 +158,7 @@ func (l *Lair) closeConns(onlyIdle bool) {
 		l.closing = true
 	}
 	for c, m := range l.conns {
-		if !onlyIdle || !m.busy.Load() {
+		if !onlyIdle || m.busy.Load() == 0 {
 			_ = c.Close()
 		}
 	}
@@ -204,202 +175,279 @@ func (l *Lair) drainAll() {
 	case <-done:
 		return
 	case <-time.After(l.cfg.ShutdownTimeout.D()):
-		l.logger.Warn("some sessions were still running when the shutdown wait ran out; closing them")
+		l.logger.Warn("some sessions outlived the shutdown wait; closing them")
 	}
 	l.closeConns(false)
 	select {
 	case <-done:
 	case <-time.After(forceWait):
-		l.logger.Error("some connections did not stop even after being closed; giving up on them and exiting")
+		l.logger.Error("some connections refused to stop; giving up")
 	}
 }
 
-func (l *Lair) welcome(ctx context.Context, raw net.Conn) (*Tunnel, error) {
-	if l.tlsCfg == nil {
-		return WrapTunnel(raw, nil), nil
-	}
-	b := NewBatcher(raw)
-	tc := tls.Server(b, l.tlsCfg)
+type authConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (a *authConn) Read(p []byte) (int, error) { return a.r.Read(p) }
+
+func (l *Lair) welcome(ctx context.Context, raw net.Conn) (*tls.Conn, *bufio.Reader, []byte, bool) {
+	tc := tls.Server(raw, l.tlsCfg)
 	hctx, cancel := context.WithTimeout(ctx, l.cfg.HandshakeTimeout.D())
 	err := tc.HandshakeContext(hctx)
 	cancel()
 	if err != nil {
-		return nil, fmt.Errorf("tls: %w", err)
+		return nil, nil, nil, false
 	}
 	state := tc.ConnectionState()
 	bind, err := state.ExportKeyingMaterial("nakis/bind", nil, 32)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, false
 	}
-	mc := WrapTunnel(tc, b)
-	mc.Bind = bind
-	return mc, nil
+	return tc, bufio.NewReaderSize(tc, 16<<10), bind, true
 }
 
-var errTurnedAway = errors.New("turned away")
-
-func (l *Lair) admit(mc *Tunnel) error {
-	frame, _, err := mc.ReadFirst(l.cfg.IdleTimeout.D(), min(l.cfg.HandshakeTimeout.D(), firstBody))
-	if err != nil {
-		return err
-	}
-	if frame == nil {
-		l.refuse(mc, errors.New("not a nakis frame"))
-		l.quietClose(mc)
-		return errTurnedAway
-	}
-	var verdict error
-	if len(frame) < ProofSize {
-		verdict = ErrBadMac
-	} else {
-		verdict = l.guard.Accept(frame[:ProofSize], mc.Bind)
-	}
-	if verdict != nil {
-		PutBuf(frame)
-		l.refuse(mc, verdict)
-		l.quietClose(mc)
-		return errTurnedAway
-	}
-	if len(frame) == ProofSize {
-		PutBuf(frame)
-		return nil
-	}
-	mc.Unread(frame, ProofSize)
-	return nil
-}
-
-func (l *Lair) refuse(mc *Tunnel, err error) {
-	remote := mc.RemoteAddr().String()
-	l.turned.Add(1)
-	if l.turnNote.CompareAndSwap(false, true) {
-		time.AfterFunc(time.Minute, func() {
-			n := l.turned.Swap(0)
-			l.turnNote.Store(false)
-			l.logger.Warn(fmt.Sprintf("turned away %d connection(s) in the last minute that didn't present a valid proof; if one of them is yours, check the uuid and the clock", n))
-		})
-	}
-	var stale *StaleError
-	if errors.As(err, &stale) && l.skewNote.CompareAndSwap(false, true) {
-		l.logger.Warn(fmt.Sprintf("a client's clock is %v away from mine; the allowed gap is %v", stale.Skew.Round(time.Second), ProofWindow), "remote", remote)
-		time.AfterFunc(10*time.Second, func() { l.skewNote.Store(false) })
-		return
-	}
-	l.logger.Debug("proof refused", "remote", remote, "err", err)
-}
-
-func (l *Lair) handleConn(ctx context.Context, raw net.Conn) {
+func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	defer raw.Close()
-	mark := l.markOf(raw)
 	defer func() {
 		if r := recover(); r != nil {
-			l.logger.Error("handleConn panic", "remote", raw.RemoteAddr().String(), "err", r)
+			l.logger.Error("handleConn panic", "err", r)
 		}
 	}()
-
-	mc, err := l.welcome(ctx, raw)
+	tc, br, bind, ok := l.welcome(ctx, raw)
+	if !ok {
+		return
+	}
+	defer tc.Close()
+	_ = tc.SetReadDeadline(time.Now().Add(l.cfg.HandshakeTimeout.D()))
+	peek, err := br.Peek(protocol.AuthSize)
 	if err != nil {
-		l.logger.Debug("handshake failed", "remote", raw.RemoteAddr().String(), "err", err)
+		_ = tc.Close()
 		return
 	}
-	defer mc.Close()
-	if err := l.admit(mc); err != nil {
+	if !protocol.Check(l.id, bind, peek) {
+		l.fallback(tc, br)
 		return
 	}
-
+	_, _ = br.Discard(protocol.AuthSize)
+	_ = tc.SetReadDeadline(time.Time{})
+	ac := &authConn{Conn: tc, r: br}
+	sess := nmux.Server(ac)
+	defer sess.Close()
+	var open atomic.Int32
 	for {
-		_ = raw.SetReadDeadline(time.Now().Add(l.cfg.IdleTimeout.D()))
-		again, err := l.serveOne(ctx, mc, mark)
-		mark.busy.Store(false)
+		st, err := sess.Accept()
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, ErrNap) && ctx.Err() == nil {
-				l.logger.Debug("nakis request ended", "remote", raw.RemoteAddr().String(), "err", err)
-			}
 			return
 		}
-		if !again {
-			l.logger.Debug("tunnel not reusable, closing", "remote", raw.RemoteAddr().String())
+		if open.Add(1) > int32(l.cfg.MaxStreams) {
+			_ = st.Abort()
+			open.Add(-1)
+			continue
+		}
+		mark.busy.Add(1)
+		go func(st *nmux.Stream) {
+			defer func() {
+				open.Add(-1)
+				mark.busy.Add(-1)
+				if r := recover(); r != nil {
+					l.logger.Error("stream panic", "err", r)
+				}
+			}()
+			l.handleStream(ctx, st)
+		}(st)
+	}
+}
+
+func (l *Lair) fallback(tc net.Conn, br *bufio.Reader) {
+	_ = tc.SetReadDeadline(time.Time{})
+	if l.cfg.Fallback != "" {
+		c, err := net.DialTimeout("tcp", l.cfg.Fallback, 5*time.Second)
+		if err == nil {
+			defer c.Close()
+			defer tc.Close()
+			done := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(c, br)
+				closeWrite(c)
+				close(done)
+			}()
+			_, _ = io.Copy(tc, c)
+			<-done
 			return
 		}
 	}
+	peek, _ := br.Peek(br.Buffered())
+	low := bytes.ToLower(peek)
+	if bytes.HasPrefix(low, []byte("get ")) || bytes.HasPrefix(low, []byte("head ")) || bytes.HasPrefix(low, []byte("post ")) {
+		_, _ = tc.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	}
+	_ = tc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	_ = tc.Close()
 }
 
-func readN(mc *Tunnel, n int) ([]byte, error) {
-	buf := make([]byte, n)
-	_, err := io.ReadFull(mc, buf)
-	return buf, err
-}
-
-func (l *Lair) serveOne(ctx context.Context, mc *Tunnel, mark *connMark) (bool, error) {
-	version, err := mc.ReadByte()
+func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
+	defer st.Close()
+	switch st.Kind() {
+	case nmux.KindDatagram:
+		l.handleDatagram(ctx, st)
+		return
+	case nmux.KindStream:
+	default:
+		_ = st.Abort()
+		return
+	}
+	host, port, _, err := protocol.DecodeAddr(st.Addr())
 	if err != nil {
-		return false, err
+		_, _ = st.Write(protocol.OopsBytes(0, "bad request"))
+		_ = st.CloseWrite()
+		return
 	}
-	mark.busy.Store(true)
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	if version != HelloVersion {
-		return false, fmt.Errorf("nakis: invalid protocol version 0x%x", version)
-	}
-	cmd, err := mc.ReadByte()
+	target := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	dctx, cancel := context.WithTimeout(ctx, l.cfg.DialTimeout.D())
+	defer cancel()
+	up, err := l.dialTarget(dctx, host, port)
 	if err != nil {
-		return false, err
-	}
-	if cmd != CmdHug {
-		return false, fmt.Errorf("nakis: unknown command 0x%x", cmd)
-	}
-
-	idLen, err := mc.ReadByte()
-	if err != nil {
-		return false, err
-	}
-	if idLen > 0 {
-		if _, err := readN(mc, int(idLen)); err != nil {
-			return false, err
-		}
-	}
-	hostLen, err := mc.ReadByte()
-	if err != nil {
-		return false, err
-	}
-	if hostLen == 0 {
-		return false, errors.New("nakis: connect host empty")
-	}
-	host, err := readN(mc, int(hostLen))
-	if err != nil {
-		return false, err
-	}
-	pb, err := readN(mc, 2)
-	if err != nil {
-		return false, err
-	}
-	_ = mc.SetReadDeadline(time.Time{})
-
-	if string(host) == uotHost {
-		return l.uot(ctx, mc), nil
-	}
-	target := net.JoinHostPort(string(host), strconv.Itoa(int(binary.BigEndian.Uint16(pb))))
-	return l.hug(ctx, mc, target), nil
-}
-
-func (l *Lair) hug(ctx context.Context, mc *Tunnel, target string) bool {
-	l.logger.Debug("nakis tcp", "remote", mc.RemoteAddr().String(), "target", target)
-
-	up, err := l.dialTarget(ctx, target)
-	if err != nil {
-		l.logger.Warn("couldn't connect to a target for a client", "reason", oopsText(err))
 		l.logger.Debug("target connect failed", "target", target, "err", err)
-		_ = mc.Send(nil, OopsBytes(errnoOf(err), oopsText(err)))
-		return false
+		_, _ = st.Write(protocol.OopsBytes(errnoOf(err), oopsText(err)))
+		_ = st.CloseWrite()
+		return
 	}
-	defer up.Close()
-	if _, ok := l.track(up, true); !ok {
-		return false
+	if _, err := st.Write([]byte{protocol.Cozy}); err != nil {
+		_ = up.Close()
+		return
 	}
-	defer l.untrack(up)
+	Relay(st, up)
+}
 
-	_, port, _ := net.SplitHostPort(target)
-	return newNest(l, mc, up, tlsLike(port)).run()
+func (l *Lair) handleDatagram(ctx context.Context, st *nmux.Stream) {
+	if !l.cfg.UDP {
+		_ = st.Abort()
+		return
+	}
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		_ = st.Abort()
+		return
+	}
+	defer pc.Close()
+	var mu sync.Mutex
+	sent := map[netip.Addr]struct{}{}
+	note := func(ip netip.Addr) {
+		mu.Lock()
+		if len(sent) >= udpDestCap {
+			for k := range sent {
+				delete(sent, k)
+				break
+			}
+		}
+		sent[ip] = struct{}{}
+		mu.Unlock()
+	}
+	allowed := func(ip netip.Addr) bool {
+		mu.Lock()
+		_, ok := sent[ip]
+		mu.Unlock()
+		return ok
+	}
+	replyDone := make(chan struct{})
+	go func() {
+		defer close(replyDone)
+		buf := make([]byte, 0xffff)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			ua, ok := from.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			ap := ua.AddrPort()
+			ip := ap.Addr().WithZone("").Unmap()
+			if !allowed(ip) {
+				continue
+			}
+			d, err := protocol.EncodeDatagram(ip.String(), ap.Port(), buf[:n])
+			if err != nil {
+				continue
+			}
+			if err := st.WriteDatagram(d); err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = pc.Close()
+		<-replyDone
+	}()
+	var resolvedMu sync.Mutex
+	resolved := map[string]netip.Addr{}
+	for {
+		_ = st.SetReadDeadline(time.Now().Add(l.cfg.UDPIdleTimeout.D()))
+		p, err := st.ReadDatagram()
+		if err != nil {
+			return
+		}
+		host, port, data, err := protocol.DecodeDatagram(p)
+		if err != nil || port == 0 {
+			continue
+		}
+		ip, ok := l.udpAddr(ctx, host, resolvedMu.Lock, resolvedMu.Unlock, resolved)
+		if !ok {
+			continue
+		}
+		if !l.cfg.AllowPrivate && blockedAddr(ip) {
+			continue
+		}
+		if _, err := pc.WriteTo(data, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))); err != nil {
+			continue
+		}
+		note(ip)
+	}
+}
+
+func (l *Lair) udpAddr(ctx context.Context, host string, lock, unlock func(), cache map[string]netip.Addr) (netip.Addr, bool) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.WithZone("").Unmap(), true
+	}
+	lock()
+	ip, ok := cache[host]
+	unlock()
+	if ok {
+		return ip, true
+	}
+	rctx, cancel := context.WithTimeout(ctx, l.cfg.DialTimeout.D())
+	defer cancel()
+	list, err := l.names.Resolve(rctx, host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	var pick netip.Addr
+	for _, item := range list {
+		v, err := netip.ParseAddr(item)
+		if err != nil {
+			continue
+		}
+		v = v.WithZone("").Unmap()
+		if !l.cfg.AllowPrivate && blockedAddr(v) {
+			continue
+		}
+		if !pick.IsValid() || (v.Is4() && !pick.Is4()) {
+			pick = v
+		}
+	}
+	if !pick.IsValid() {
+		return netip.Addr{}, false
+	}
+	lock()
+	if len(cache) > 256 {
+		clear(cache)
+	}
+	cache[host] = pick
+	unlock()
+	return pick, true
 }
 
 func oopsText(err error) string {
@@ -440,10 +488,7 @@ var errPrivate = errors.New("target address is private; set allow_private to per
 
 var blockedNets = func() []netip.Prefix {
 	var out []netip.Prefix
-	for _, s := range []string{
-		"0.0.0.0/8",
-		"fec0::/10",
-	} {
+	for _, s := range []string{"0.0.0.0/8", "fec0::/10", "100.64.0.0/10"} {
 		out = append(out, netip.MustParsePrefix(s))
 	}
 	return out
@@ -480,13 +525,8 @@ func blockedAddr(addr netip.Addr) bool {
 	return false
 }
 
-const (
-	dialWidth   = 4
-	dialStagger = 120 * time.Millisecond
-)
-
 func (l *Lair) dialer() *net.Dialer {
-	cc := Congestion(l.cfg.Congestion, l.warnCongestion)
+	cc := congestion(l.cfg.Congestion, l.logger)
 	return &net.Dialer{
 		Timeout:   l.cfg.DialTimeout.D(),
 		KeepAlive: l.cfg.Keepalive.D(),
@@ -512,18 +552,14 @@ func (l *Lair) addresses(ctx context.Context, host string) ([]string, error) {
 	if len(ips) == 0 {
 		return nil, errors.New("no usable address")
 	}
-	ips = Interleave(ips)
+	ips = resolver.Interleave(ips)
 	if len(ips) > dialWidth {
 		ips = ips[:dialWidth]
 	}
 	return ips, nil
 }
 
-func (l *Lair) dialTarget(ctx context.Context, target string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(target)
-	if err != nil {
-		return nil, err
-	}
+func (l *Lair) dialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	if strings.ContainsRune(host, '%') {
 		return nil, errors.New("target address must not carry a zone")
 	}
@@ -533,31 +569,30 @@ func (l *Lair) dialTarget(ctx context.Context, target string) (net.Conn, error) 
 	}
 	d := l.dialer()
 	if len(ips) == 1 {
-		return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0], port))
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0], fmt.Sprintf("%d", port)))
 	}
-
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type result struct {
+	type res struct {
 		c   net.Conn
 		err error
 	}
-	out := make(chan result, len(ips))
+	out := make(chan res, len(ips))
 	for i, ip := range ips {
-		go func() {
+		go func(i int, ip string) {
 			if i > 0 {
 				t := time.NewTimer(time.Duration(i) * dialStagger)
 				defer t.Stop()
 				select {
 				case <-t.C:
 				case <-raceCtx.Done():
-					out <- result{err: raceCtx.Err()}
+					out <- res{err: raceCtx.Err()}
 					return
 				}
 			}
-			c, err := d.DialContext(raceCtx, "tcp", net.JoinHostPort(ip, port))
-			out <- result{c, err}
-		}()
+			c, err := d.DialContext(raceCtx, "tcp", net.JoinHostPort(ip, fmt.Sprintf("%d", port)))
+			out <- res{c: c, err: err}
+		}(i, ip)
 	}
 	var last error
 	for i := range ips {
@@ -566,7 +601,8 @@ func (l *Lair) dialTarget(ctx context.Context, target string) (net.Conn, error) 
 			cancel()
 			go func(left int) {
 				for ; left > 0; left-- {
-					if x := <-out; x.c != nil {
+					x := <-out
+					if x.c != nil {
 						_ = x.c.Close()
 					}
 				}
@@ -578,272 +614,4 @@ func (l *Lair) dialTarget(ctx context.Context, target string) (net.Conn, error) 
 	return nil, last
 }
 
-const serverDrain = 5 * time.Second
-
-type nest struct {
-	srv    *Lair
-	tun    *Tunnel
-	target net.Conn
-
-	mu     sync.Mutex
-	cond   *sync.Cond
-	box    *Box
-	closed bool
-	eof    bool
-
-	gate *Gate
-
-	wMu     sync.Mutex
-	greeted bool
-
-	napSeen      atomic.Bool
-	napSent      atomic.Bool
-	broken       atomic.Bool
-	feedWG       sync.WaitGroup
-	gatherFinish chan struct{}
-	half         time.Duration
-}
-
-func newNest(srv *Lair, tun *Tunnel, target net.Conn, inner bool) *nest {
-	cfg := srv.cfg
-	n := &nest{
-		srv:          srv,
-		tun:          tun,
-		target:       target,
-		box:          NewBox(cfg.MergePack, 0),
-		gatherFinish: make(chan struct{}),
-		half:         cfg.HalfCloseTimeout.D(),
-	}
-	n.cond = sync.NewCond(&n.mu)
-	n.gate = NewGate(GateOptions{
-		Pack:  cfg.SendPack,
-		Tail:  cfg.SendTail,
-		Quiet: cfg.SendQuiet,
-		Head:  Headroom,
-		Plan:  personaPlan(false, inner, 0),
-		Pad:   true,
-		Fill:  personaFill,
-	}, n.write)
-	return n
-}
-
-func (n *nest) write(wire []byte, pad int) error {
-	n.wMu.Lock()
-	defer n.wMu.Unlock()
-	if n.greeted {
-		return n.fail(n.tun.SendWirePad(wire, pad))
-	}
-	n.greeted = true
-	pre := GetBuf(len(wire) + 1)
-	pre[Headroom] = RespCozy
-	copy(pre[Headroom+1:], wire[Headroom:])
-	err := n.tun.SendWirePad(pre, pad)
-	PutBuf(pre)
-	return n.fail(err)
-}
-
-func (n *nest) fail(err error) error {
-	if err != nil {
-		n.broken.Store(true)
-	}
-	return err
-}
-
-func (n *nest) sendNap() error {
-	n.wMu.Lock()
-	defer n.wMu.Unlock()
-	if !n.greeted {
-		n.greeted = true
-		if err := n.tun.Send(nil, CozyByte); err != nil {
-			return err
-		}
-	}
-	return n.tun.Nap()
-}
-
-func (n *nest) stop() {
-	n.mu.Lock()
-	n.closed = true
-	n.box.Drain()
-	n.cond.Broadcast()
-	n.mu.Unlock()
-	_ = n.target.Close()
-}
-
-func (n *nest) deposit(p []byte) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for n.box.Size() >= n.srv.cfg.MaxQueue && !n.closed {
-		n.cond.Wait()
-	}
-	if n.closed {
-		return false
-	}
-	n.box.Sprinkle(p)
-	n.cond.Broadcast()
-	return true
-}
-
-func (n *nest) gather() {
-	defer close(n.gatherFinish)
-	for {
-		if n.napSent.Load() {
-			_ = n.tun.SetReadDeadline(time.Now().Add(n.half))
-		}
-		p, err := n.tun.ReadFrame()
-		if err != nil {
-			if errors.Is(err, ErrNap) {
-				n.napSeen.Store(true)
-				_ = n.target.SetReadDeadline(time.Now().Add(n.half))
-			} else {
-				n.broken.Store(true)
-			}
-			n.mu.Lock()
-			n.eof = true
-			n.cond.Broadcast()
-			n.mu.Unlock()
-			return
-		}
-		if !n.deposit(p) {
-			PutBuf(p)
-		}
-	}
-}
-
-func (n *nest) feed() {
-	defer n.feedWG.Done()
-	for {
-		n.mu.Lock()
-		for n.box.Empty() && !n.eof && !n.closed {
-			n.cond.Wait()
-		}
-		if n.closed {
-			n.mu.Unlock()
-			return
-		}
-		if n.box.Empty() {
-			n.mu.Unlock()
-			if n.broken.Load() {
-				n.stop()
-			} else {
-				CloseWrite(n.target)
-			}
-			return
-		}
-		d, merged := n.box.Bundle(nil)
-		n.cond.Broadcast()
-		n.mu.Unlock()
-
-		_, err := n.target.Write(d)
-		if !merged {
-			PutBuf(d)
-		}
-		if err != nil {
-			n.srv.logger.Debug("target write failed", "err", err)
-			n.stop()
-			return
-		}
-	}
-}
-
-func (n *nest) mill() (clean bool) {
-	wire := GetBuf(Headroom + PackCap)
-	defer PutBuf(wire)
-	half := PackCap >> 1
-	defer func() {
-		n.gate.Flush()
-		n.gate.Close()
-	}()
-
-	for {
-		if n.napSeen.Load() {
-			_ = n.target.SetReadDeadline(time.Now().Add(n.half))
-		}
-		k, err := n.target.Read(wire[Headroom:])
-		if k > 0 {
-			if k >= half {
-				n.gate.Flush()
-				if n.write(wire[:Headroom+k], 0) != nil {
-					return
-				}
-			} else {
-				n.gate.Feed(wire[Headroom : Headroom+k])
-			}
-			if n.broken.Load() {
-				return
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return !n.broken.Load()
-			}
-			if !errors.Is(err, net.ErrClosed) {
-				n.srv.logger.Debug("target read ended", "err", err)
-			}
-			return false
-		}
-	}
-}
-
-func (n *nest) run() bool {
-	if lead := n.tun.TakePending(); lead != nil {
-		n.box.Sprinkle(lead)
-	}
-	n.feedWG.Add(1)
-	go n.feed()
-	go n.gather()
-
-	if !n.mill() {
-		n.stop()
-		n.feedWG.Wait()
-		n.dispose()
-		if n.broken.Load() || n.sendNap() != nil {
-			return false
-		}
-		n.napSent.Store(true)
-		_ = n.tun.SetReadDeadline(time.Now().Add(serverDrain))
-		<-n.gatherFinish
-		return n.finish()
-	}
-
-	if n.sendNap() != nil {
-		n.stop()
-		n.feedWG.Wait()
-		n.dispose()
-		return false
-	}
-	n.napSent.Store(true)
-	_ = n.tun.SetReadDeadline(time.Now().Add(n.half))
-	<-n.gatherFinish
-	guard := time.AfterFunc(n.half, n.stop)
-	n.feedWG.Wait()
-	guard.Stop()
-	n.stop()
-	n.dispose()
-	return n.finish()
-}
-
-func (n *nest) dispose() {
-	n.mu.Lock()
-	n.box.Dispose()
-	n.mu.Unlock()
-}
-
-func (n *nest) finish() bool {
-	if n.broken.Load() || !n.napSeen.Load() {
-		return false
-	}
-	_ = n.tun.SetReadDeadline(time.Time{})
-	return true
-}
-
-const (
-	firstBody = 3 * time.Second
-	drainWait = time.Second
-	drainMax  = 4096
-)
-
-func (l *Lair) quietClose(mc *Tunnel) {
-	_ = mc.Conn.SetReadDeadline(time.Now().Add(drainWait))
-	_, _ = mc.Discard(drainMax)
-}
+var _ = binary.BigEndian

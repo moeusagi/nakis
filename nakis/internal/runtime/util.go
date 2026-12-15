@@ -7,9 +7,7 @@ import (
 	"time"
 )
 
-type acceptPause struct {
-	d time.Duration
-}
+type acceptPause struct{ d time.Duration }
 
 func (p *acceptPause) reset() { p.d = 0 }
 

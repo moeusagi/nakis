@@ -512,11 +512,6 @@ render_server_json() {
     echo "  \"half_close_timeout\": \"$HALF_CLOSE_TIMEOUT\","
     echo "  \"udp\": $UDP,"
     echo "  \"udp_idle_timeout\": \"$UDP_IDLE_TIMEOUT\","
-    echo "  \"send_pack\": $SEND_PACK,"
-    echo "  \"send_tail\": $SEND_TAIL,"
-    echo "  \"send_quiet\": $SEND_QUIET,"
-    echo "  \"merge_pack\": $MERGE_PACK,"
-    echo "  \"max_queue\": $MAX_QUEUE,"
     echo "  \"tls\": true,"
     echo "  \"tls_cert\": \"$CONF/cert.pem\","
     echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
@@ -1124,12 +1119,6 @@ wizard() {
   prompt HALF_CLOSE_TIMEOUT "半关闭（一端已发完）后，另一个方向最多空闲多久就收尾" "" adv
   prompt UDP "是否承载 UDP（语音通话 / QUIC / 游戏等，走 UoT；false = 只跑 TCP）" "" adv
   prompt UDP_IDLE_TIMEOUT "UDP 关联多久没有任何数据就回收" "" adv
-  prompt SEND_PACK "下行合包上限（字节）" "" adv
-  prompt SEND_TAIL "合包尾部残余（字节）" "" adv
-  prompt SEND_QUIET "合包安静延长轮数" "" adv
-  prompt MERGE_PACK "上行合并上限（字节）" "" adv
-  prompt MAX_QUEUE "每条连接的待发队列上限（字节）" "" adv
-  if [ "$SEND_TAIL" -ge "$SEND_PACK" ]; then die "send_tail 必须小于 send_pack"; fi
 }
 
 main "$@"

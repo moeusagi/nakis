@@ -53,15 +53,10 @@ type ClientConfig struct {
 	PoolLo           int      `json:"pool_lo"`
 	PoolHi           int      `json:"pool_hi"`
 	PoolMaxAge       Span     `json:"pool_max_age"`
-	PoolMaxUses      int      `json:"pool_max_uses"`
+	MaxStreams       int      `json:"max_streams"`
 	Keepalive        Span     `json:"keepalive"`
 	LogLevel         string   `json:"log_level"`
 	Congestion       string   `json:"congestion"`
-	SendPack         int      `json:"send_pack"`
-	SendTail         int      `json:"send_tail"`
-	SendQuiet        int      `json:"send_quiet"`
-	ShapeUp          [][2]int `json:"shape_up"`
-	ShapeWait        Span     `json:"shape_wait"`
 	HalfCloseTimeout Span     `json:"half_close_timeout"`
 	TLS              bool     `json:"tls"`
 	AllowInsecure    bool     `json:"allow_insecure"`
@@ -69,7 +64,7 @@ type ClientConfig struct {
 	TLSPins          []string `json:"tls_pins"`
 	ECHConfig        string   `json:"ech_config"`
 
-	NoWarm bool
+	NoWarm bool `json:"-"`
 }
 
 type ServerConfig struct {
@@ -84,13 +79,10 @@ type ServerConfig struct {
 	UDP              bool     `json:"udp"`
 	UDPIdleTimeout   Span     `json:"udp_idle_timeout"`
 	Congestion       string   `json:"congestion"`
-	SendPack         int      `json:"send_pack"`
-	SendTail         int      `json:"send_tail"`
-	SendQuiet        int      `json:"send_quiet"`
-	MergePack        int      `json:"merge_pack"`
-	MaxQueue         int      `json:"max_queue"`
 	MaxConns         int      `json:"max_conns"`
+	MaxStreams       int      `json:"max_streams"`
 	AllowPrivate     bool     `json:"allow_private"`
+	Fallback         string   `json:"fallback"`
 	Keepalive        Span     `json:"keepalive"`
 	LogLevel         string   `json:"log_level"`
 	TLS              bool     `json:"tls"`
@@ -108,13 +100,9 @@ func DefaultClient() ClientConfig {
 		PoolLo:           2,
 		PoolHi:           32,
 		PoolMaxAge:       Span(45 * time.Second),
-		PoolMaxUses:      8,
+		MaxStreams:       128,
 		Keepalive:        Span(15 * time.Second),
 		LogLevel:         "info",
-		SendPack:         20 * 1024,
-		SendTail:         512,
-		SendQuiet:        4,
-		ShapeWait:        Span(20 * time.Millisecond),
 		HalfCloseTimeout: Span(120 * time.Second),
 		TLS:              true,
 	}
@@ -133,11 +121,7 @@ func DefaultServer() ServerConfig {
 		Keepalive:        Span(15 * time.Second),
 		LogLevel:         "info",
 		MaxConns:         4096,
-		SendPack:         32 * 1024,
-		SendTail:         512,
-		SendQuiet:        4,
-		MergePack:        20 * 1024,
-		MaxQueue:         4 * 1024 * 1024,
+		MaxStreams:       1024,
 		TLS:              true,
 	}
 }
@@ -293,34 +277,15 @@ func (c *ClientConfig) Tidy() error {
 	if _, err := ParseLevel(c.LogLevel); err != nil {
 		return err
 	}
-	if err := checkShape(c.ShapeUp); err != nil {
-		return err
-	}
 	c.RaceCount = clamp(c.RaceCount, 2, 12)
 	c.PoolLo = clamp(c.PoolLo, 1, 1024)
 	c.PoolHi = clamp(c.PoolHi, c.PoolLo+1, 4096)
-	c.PoolMaxUses = clamp(c.PoolMaxUses, 0, 100)
-	c.SendPack = clamp(c.SendPack, 1024, protocol.PackCap)
-	c.SendTail = clamp(c.SendTail, 0, c.SendPack-1)
-	c.SendQuiet = clamp(c.SendQuiet, 0, 64)
+	c.MaxStreams = clamp(c.MaxStreams, 1, 4096)
 	positive(&c.DialTimeout, 8*time.Second)
 	positive(&c.HandshakeTimeout, 10*time.Second)
 	positive(&c.PoolMaxAge, 15*time.Second)
 	positive(&c.Keepalive, 15*time.Second)
-	positive(&c.ShapeWait, 20*time.Millisecond)
 	positive(&c.HalfCloseTimeout, 120*time.Second)
-	return nil
-}
-
-func checkShape(plan [][2]int) error {
-	if len(plan) > protocol.ShapeSlots {
-		return fmt.Errorf("shape_up takes at most %d ranges", protocol.ShapeSlots)
-	}
-	for i, r := range plan {
-		if r[0] < 1 || r[1] < r[0] || r[1] > protocol.ShapeCap {
-			return fmt.Errorf("shape_up[%d]: need 1 <= min <= max <= %d", i, protocol.ShapeCap)
-		}
-	}
 	return nil
 }
 
@@ -341,11 +306,8 @@ func (s *ServerConfig) Tidy() error {
 	if !s.TLS {
 		return errors.New("plaintext mode is gone; tls must stay enabled")
 	}
-	s.SendPack = clamp(s.SendPack, 1024, protocol.PackCap)
-	s.SendTail = clamp(s.SendTail, 0, s.SendPack-1)
-	s.SendQuiet = clamp(s.SendQuiet, 0, 64)
-	s.MergePack = clamp(s.MergePack, 1024, protocol.FrameCap)
-	s.MaxQueue = clamp(s.MaxQueue, 64*1024, 256*1024*1024)
+	s.MaxStreams = clamp(s.MaxStreams, 1, 8192)
+	s.MaxConns = clamp(s.MaxConns, 1, 1<<20)
 	positive(&s.DialTimeout, 5*time.Second)
 	positive(&s.HandshakeTimeout, 10*time.Second)
 	positive(&s.IdleTimeout, 120*time.Second)
@@ -353,7 +315,6 @@ func (s *ServerConfig) Tidy() error {
 	positive(&s.HalfCloseTimeout, 120*time.Second)
 	positive(&s.UDPIdleTimeout, 300*time.Second)
 	positive(&s.Keepalive, 15*time.Second)
-	s.MaxConns = clamp(s.MaxConns, 1, 1<<20)
 	return nil
 }
 

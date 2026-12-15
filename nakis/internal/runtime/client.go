@@ -5,14 +5,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	. "github.com/n-yarvex/nakis/internal/config"
-	. "github.com/n-yarvex/nakis/internal/protocol"
-	. "github.com/n-yarvex/nakis/internal/resolver"
-	. "github.com/n-yarvex/nakis/internal/secure"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,172 +18,282 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/config"
+	"github.com/n-yarvex/nakis/internal/nmux"
+	"github.com/n-yarvex/nakis/internal/protocol"
+	"github.com/n-yarvex/nakis/internal/resolver"
+	"github.com/n-yarvex/nakis/internal/secure"
 )
+
+const (
+	spawnCap   = 16
+	raceStep   = 50 * time.Millisecond
+	dnsTTL     = 30 * time.Second
+	udpTimeout = 5 * time.Minute
+	scoreCap   = 4096
+	maxDrain   = 5 * time.Second
+)
+
+var errSkipped = errors.New("dial skipped")
 
 type tuning struct {
 	poolHi int
 	raceN  int
 }
 
-type Kitten struct {
-	cfg    ClientConfig
-	scout  *scout
-	pool   *purrPool
-	plan   []Range
-	logger *slog.Logger
+type carrier struct {
+	sess   *nmux.Session
+	seq    uint64
+	opened time.Time
+}
 
-	hinted  atomic.Bool
-	firstUp atomic.Bool
-	sem     chan struct{}
-	kick    chan struct{}
+func (c *carrier) alive() bool { return c.sess != nil && c.sess.Err() == nil }
 
-	tuneNow  atomic.Pointer[tuning]
-	tuneFast tuning
-	tuneMid  tuning
-	tuneSlow tuning
+type furPool struct {
+	maxCarriers int
+	maxStreams  int
+	mu          sync.Mutex
+	all         []*carrier
+	closed      bool
+	seq         atomic.Uint64
+}
 
-	mu      sync.Mutex
-	want    int
-	flying  int
-	used    int
-	miss    int
-	calm    int
-	fails   int
-	hold    time.Time
-	hits    uint64
-	misses  uint64
-	tuneLap int
+func newFurPool(maxCarriers, maxStreams int) *furPool {
+	return &furPool{maxCarriers: maxCarriers, maxStreams: maxStreams}
+}
 
-	ctx      context.Context
-	cancel   context.CancelFunc
-	loop     sync.WaitGroup
-	sessions sync.WaitGroup
+func (p *furPool) add(c *carrier) {
+	if c == nil {
+		return
+	}
+	c.seq = p.seq.Add(1)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = c.sess.Close()
+		return
+	}
+	p.all = append(p.all, c)
+	p.mu.Unlock()
+}
 
-	smu     sync.Mutex
-	active  map[*sessionRef]struct{}
-	closing bool
+func (p *furPool) pick() *carrier {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var best *carrier
+	for _, c := range p.all {
+		if !c.alive() {
+			continue
+		}
+		n := c.sess.NumStreams()
+		if n >= p.maxStreams {
+			continue
+		}
+		if best == nil || n < best.sess.NumStreams() || (n == best.sess.NumStreams() && c.seq > best.seq) {
+			best = c
+		}
+	}
+	return best
+}
+
+func (p *furPool) drop(c *carrier) {
+	p.mu.Lock()
+	for i, x := range p.all {
+		if x == c {
+			p.all = append(p.all[:i], p.all[i+1:]...)
+			break
+		}
+	}
+	p.mu.Unlock()
+	_ = c.sess.Close()
+}
+
+func (p *furPool) counts() (total, idle int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	live := p.all[:0]
+	for _, c := range p.all {
+		if !c.alive() {
+			_ = c.sess.Close()
+			continue
+		}
+		live = append(live, c)
+		if c.sess.NumStreams() == 0 {
+			idle++
+		}
+	}
+	p.all = live
+	return len(live), idle
+}
+
+func (p *furPool) sweep(maxAge time.Duration, keepIdle int) {
+	p.mu.Lock()
+	var dead, old []*carrier
+	now := time.Now()
+	live := p.all[:0]
+	for _, c := range p.all {
+		if !c.alive() {
+			dead = append(dead, c)
+			continue
+		}
+		live = append(live, c)
+		if c.sess.NumStreams() == 0 && now.Sub(c.opened) > maxAge {
+			old = append(old, c)
+		}
+	}
+	p.all = live
+	if keepIdle > len(old) {
+		keepIdle = len(old)
+	}
+	if keepIdle < 0 {
+		keepIdle = 0
+	}
+	if len(old) > keepIdle {
+		sort.Slice(old, func(i, j int) bool { return old[i].opened.After(old[j].opened) })
+		drop := old[keepIdle:]
+		keep := make(map[*carrier]bool, len(drop))
+		for _, c := range drop {
+			keep[c] = true
+		}
+		out := p.all[:0]
+		for _, c := range p.all {
+			if !keep[c] {
+				out = append(out, c)
+			}
+		}
+		p.all = out
+		old = drop
+	} else {
+		old = nil
+	}
+	p.mu.Unlock()
+	for _, c := range append(dead, old...) {
+		_ = c.sess.Close()
+	}
+}
+
+func (p *furPool) closeAll() {
+	p.mu.Lock()
+	p.closed = true
+	all := p.all
+	p.all = nil
+	p.mu.Unlock()
+	for _, c := range all {
+		_ = c.sess.Close()
+	}
 }
 
 type sessionRef struct {
 	mu      sync.Mutex
 	app     net.Conn
 	cancel  context.CancelFunc
-	tunnel  *Tunnel
+	stream  net.Conn
 	aborted bool
 }
 
-func (s *sessionRef) Bind(mc *Tunnel) bool {
+func (s *sessionRef) bind(c net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.aborted {
 		return false
 	}
-	s.tunnel = mc
+	s.stream = c
 	return true
 }
 
 func (s *sessionRef) abort() {
 	s.mu.Lock()
 	s.aborted = true
-	mc, cancel := s.tunnel, s.cancel
+	st, cancel := s.stream, s.cancel
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	_ = s.app.Close()
-	if mc != nil {
-		_ = mc.Close()
+	if st != nil {
+		abortStream(st)
 	}
 }
 
-func (k *Kitten) beginSession(app net.Conn) (*sessionRef, bool) {
-	k.smu.Lock()
-	defer k.smu.Unlock()
-	if k.closing {
-		return nil, false
-	}
-	ref := &sessionRef{app: app}
-	k.active[ref] = struct{}{}
-	k.sessions.Add(1)
-	return ref, true
+type Kitten struct {
+	cfg    config.ClientConfig
+	id     []byte
+	tlsCfg *tls.Config
+	scout  *scout
+	pool   *furPool
+	logger *slog.Logger
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	loop   sync.WaitGroup
+	kick   chan struct{}
+	work   sync.WaitGroup
+
+	mu      sync.Mutex
+	want    int
+	used    int
+	miss    int
+	calm    int
+	fails   int
+	flying  int
+	hold    time.Time
+	hits    uint64
+	misses  uint64
+	tuneNow atomic.Pointer[tuning]
+
+	smu     sync.Mutex
+	active  map[*sessionRef]struct{}
+	closing bool
+	firstUp atomic.Bool
+	pinged  atomic.Bool
 }
 
-func (k *Kitten) endSession(ref *sessionRef) {
-	k.smu.Lock()
-	delete(k.active, ref)
-	k.smu.Unlock()
-	k.sessions.Done()
-}
-
-func (k *Kitten) abortSessions() {
-	k.smu.Lock()
-	refs := make([]*sessionRef, 0, len(k.active))
-	for r := range k.active {
-		refs = append(refs, r)
-	}
-	k.smu.Unlock()
-	for _, r := range refs {
-		r.abort()
-	}
-}
-
-func NewKitten(cfg ClientConfig, logger *slog.Logger) (*Kitten, error) {
-	id, err := ParseUUID(cfg.UUID)
+func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
+	id, err := protocol.ParseUUID(cfg.UUID)
 	if err != nil {
 		return nil, err
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	var tlsCfg *tls.Config
-	if cfg.TLS {
-		tlsCfg, err = TLSClientConfig(ClientOptions{
-			ServerName:    cfg.SNI,
-			Pins:          cfg.TLSPins,
-			ECHConfig:     cfg.ECHConfig,
-			AllowInsecure: cfg.AllowInsecure,
-		})
-		if err != nil {
-			return nil, err
-		}
+	tlsCfg, err := secure.TLSClientConfig(secure.ClientOptions{
+		ServerName:    cfg.SNI,
+		Pins:          cfg.TLSPins,
+		ECHConfig:     cfg.ECHConfig,
+		AllowInsecure: cfg.AllowInsecure,
+	})
+	if err != nil {
+		return nil, err
 	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	k := &Kitten{
-		cfg:      cfg,
-		logger:   logger,
-		sem:      make(chan struct{}, spawnCap),
-		kick:     make(chan struct{}, 1),
-		want:     cfg.PoolLo,
-		ctx:      ctx,
-		cancel:   cancel,
-		active:   map[*sessionRef]struct{}{},
-		tuneFast: tuning{poolHi: cfg.PoolHi, raceN: 10},
-		tuneMid:  tuning{poolHi: cfg.PoolHi, raceN: cfg.RaceCount},
-		tuneSlow: tuning{poolHi: min(cfg.PoolLo+8, cfg.PoolHi), raceN: 3},
+		cfg:    cfg,
+		id:     id,
+		tlsCfg: tlsCfg,
+		logger: logger,
+		ctx:    ctx,
+		cancel: cancel,
+		pool:   newFurPool(cfg.PoolHi, cfg.MaxStreams),
+		want:   cfg.PoolLo,
+		active: map[*sessionRef]struct{}{},
+		kick:   make(chan struct{}, 1),
 	}
-	mid := k.tuneMid
+	mid := tuning{poolHi: cfg.PoolHi, raceN: cfg.RaceCount}
 	k.tuneNow.Store(&mid)
-	for _, r := range cfg.ShapeUp {
-		k.plan = append(k.plan, Range{Min: r[0], Max: r[1]})
-	}
-	k.pool = newPurrPool(cfg.PoolHi, cfg.PoolMaxAge.D(), cfg.PoolMaxUses)
-
-	s := &scout{
+	k.scout = &scout{
 		id:        id,
 		tlsCfg:    tlsCfg,
 		handshake: cfg.HandshakeTimeout.D(),
 		step:      raceStep,
-		dns:       NewNames(dnsTTL, nil),
-		spare:     k.stash,
+		dns:       resolver.NewNames(dnsTTL, nil),
+		spare:     func(c *carrier) { k.pool.add(c) },
 		book:      map[string]*scoreCard{},
 	}
-	s.dialer = net.Dialer{
+	k.scout.dialer = net.Dialer{
 		Timeout:   cfg.DialTimeout.D(),
 		KeepAlive: cfg.Keepalive.D(),
-		Control: Congestion(cfg.Congestion, func(err error) {
-			logger.Warn("couldn't switch the congestion control, carrying on with the system default", "wanted", cfg.Congestion, "err", err)
-		}),
+		Control:   congestion(cfg.Congestion, logger),
 	}
 	for _, item := range strings.Split(cfg.Server, ",") {
 		host, port, err := net.SplitHostPort(strings.TrimSpace(item))
@@ -193,34 +301,20 @@ func NewKitten(cfg ClientConfig, logger *slog.Logger) (*Kitten, error) {
 			cancel()
 			return nil, err
 		}
-		s.servers = append(s.servers, hostPort{host, port})
+		k.scout.servers = append(k.scout.servers, hostPort{host, port})
 	}
-	k.scout = s
-
-	logger.Info("client ready",
-		"server", cfg.Server,
-		"tls", cfg.TLS,
-		"ech", cfg.ECHConfig != "",
-		"shape_up", cfg.ShapeUp,
-		"send_pack", cfg.SendPack,
-		"send_tail", cfg.SendTail,
-		"send_quiet", cfg.SendQuiet,
-	)
+	logger.Info("client ready", "server", cfg.Server, "tls", cfg.TLS, "ech", cfg.ECHConfig != "", "max_streams", cfg.MaxStreams)
 	return k, nil
 }
 
-func (k *Kitten) hintOnce(err error) {
+func (k *Kitten) pingHint(err error) {
 	if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
 		return
 	}
-	if k.hinted.CompareAndSwap(false, true) {
-		k.logger.Warn("the server hung up on a tunnel without answering. Usually that means a wrong uuid, or clocks more than 30s apart", "err", err)
-		time.AfterFunc(30*time.Second, func() { k.hinted.Store(false) })
+	if k.pinged.CompareAndSwap(false, true) {
+		k.logger.Warn("the server hung up before saying cozy; maybe the uuid is wrong", "err", err)
+		time.AfterFunc(30*time.Second, func() { k.pinged.Store(false) })
 	}
-}
-
-func (k *Kitten) stash(mc *Tunnel) {
-	k.pool.put(mc, 0)
 }
 
 func (k *Kitten) poke() {
@@ -230,128 +324,27 @@ func (k *Kitten) poke() {
 	}
 }
 
-func approach(cur, target int) int {
-	step := (target - cur) / 3
-	if step == 0 {
-		switch {
-		case target > cur:
-			step = 1
-		case target < cur:
-			step = -1
+func (k *Kitten) Start() {
+	k.loop.Add(1)
+	go func() {
+		defer k.loop.Done()
+		k.run()
+	}()
+	k.poke()
+}
+
+func (k *Kitten) run() {
+	tk := time.NewTicker(time.Second)
+	defer tk.Stop()
+	for {
+		select {
+		case <-k.ctx.Done():
+			return
+		case <-k.kick:
+		case <-tk.C:
+			k.tick()
 		}
-	}
-	return cur + step
-}
-
-func (k *Kitten) pickTuning(fails, total int, hitRate float64, rtt int64) tuning {
-	switch {
-	case fails >= 3:
-		return k.tuneFast
-	case total < 8:
-		return k.tuneMid
-	case hitRate < 0.5:
-		return k.tuneFast
-	case fails == 0 && hitRate > 0.9 && rtt > 0 && rtt < int64(300*time.Millisecond):
-		return k.tuneSlow
-	default:
-		return k.tuneMid
-	}
-}
-
-func (k *Kitten) retune() {
-	k.mu.Lock()
-	k.tuneLap++
-	if k.tuneLap < 3 {
-		k.mu.Unlock()
-		return
-	}
-	k.tuneLap = 0
-	fails := k.fails
-	hits, misses := k.hits, k.misses
-	k.mu.Unlock()
-
-	total := int(hits + misses)
-	rate := -1.0
-	if total >= 8 {
-		rate = float64(hits) / float64(total)
-	}
-	cur := k.tuneNow.Load()
-	goal := k.pickTuning(fails, total, rate, k.scout.avgRTT())
-	next := tuning{
-		poolHi: approach(cur.poolHi, goal.poolHi),
-		raceN:  approach(cur.raceN, goal.raceN),
-	}
-	next.poolHi = min(max(next.poolHi, min(k.cfg.PoolLo+4, k.cfg.PoolHi)), k.cfg.PoolHi)
-	next.raceN = min(max(next.raceN, 2), 12)
-	k.tuneNow.Store(&next)
-}
-
-func (k *Kitten) spawn() {
-	select {
-	case k.sem <- struct{}{}:
-	case <-k.ctx.Done():
-		k.mu.Lock()
-		k.flying--
-		k.mu.Unlock()
-		return
-	}
-	defer func() { <-k.sem }()
-
-	pause := time.NewTimer(time.Duration(rand.Int63n(int64(120 * time.Millisecond))))
-	select {
-	case <-pause.C:
-	case <-k.ctx.Done():
-		pause.Stop()
-	}
-	mc, err := k.scout.dialOne(k.ctx)
-
-	k.mu.Lock()
-	k.flying--
-	was := k.fails
-	if err != nil {
-		k.fails++
-		k.hold = time.Now().Add(500 * time.Millisecond << uint(min(k.fails, 6)))
-	} else {
-		k.fails = 0
-	}
-	fails := k.fails
-	k.mu.Unlock()
-	if err == nil {
-		if was >= 3 {
-			k.logger.Info("tunnels to the server are working again")
-		} else if k.firstUp.CompareAndSwap(false, true) {
-			k.logger.Info("first tunnel to the server is up")
-		}
-	}
-
-	if err == nil {
-		k.stash(mc)
-		return
-	}
-	if k.ctx.Err() == nil && (fails == 1 || fails%10 == 0) {
-		k.logger.Warn(fmt.Sprintf("couldn't open a tunnel to the server (%d failed in a row), will keep retrying with a growing pause", fails), "err", err)
-	}
-}
-
-func (k *Kitten) topUp() {
-	if k.cfg.NoWarm {
-		return
-	}
-	idle := k.pool.size()
-	k.mu.Lock()
-	if time.Now().Before(k.hold) {
-		k.mu.Unlock()
-		return
-	}
-	n := min(min(k.want, k.pool.maxSize)-idle-k.flying, spawnCap-k.flying)
-	if n <= 0 {
-		k.mu.Unlock()
-		return
-	}
-	k.flying += n
-	k.mu.Unlock()
-	for i := 0; i < n; i++ {
-		go k.spawn()
+		k.topUp()
 	}
 }
 
@@ -374,47 +367,135 @@ func (k *Kitten) tick() {
 			k.calm = 0
 		}
 	}
-	k.want = min(max(k.want, k.cfg.PoolLo), min(k.tuneNow.Load().poolHi, k.pool.maxSize))
+	k.want = min(max(k.want, k.cfg.PoolLo), min(k.tuneNow.Load().poolHi, k.cfg.PoolHi))
 	k.miss = 0
 	now := k.want
 	k.mu.Unlock()
-
 	if now != prev {
-		k.logger.Debug("pool want adjusted", "want", now, "prev", prev)
+		k.logger.Debug("carrier want adjusted", "want", now, "was", prev)
 	}
-	k.pool.sweep()
-	k.retune()
+	k.pool.sweep(k.cfg.PoolMaxAge.D(), 0)
 }
 
-func (k *Kitten) run() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	last := time.Now()
-	for {
-		select {
-		case <-k.ctx.Done():
-			return
-		case <-k.kick:
-		case <-ticker.C:
-		}
-		if time.Since(last) >= time.Second {
-			k.tick()
-			last = time.Now()
-		}
-		k.topUp()
+func (k *Kitten) topUp() {
+	if k.cfg.NoWarm {
+		return
+	}
+	total, idle := k.pool.counts()
+	k.mu.Lock()
+	if time.Now().Before(k.hold) {
+		k.mu.Unlock()
+		return
+	}
+	target := min(k.want, k.cfg.PoolHi)
+	n := target - total
+	if n == 0 && idle == 0 && total < k.cfg.PoolHi {
+		n = 1
+	}
+	if n > spawnCap-k.flying {
+		n = spawnCap - k.flying
+	}
+	if n <= 0 {
+		k.mu.Unlock()
+		return
+	}
+	k.flying += n
+	k.mu.Unlock()
+	for i := 0; i < n; i++ {
+		go k.spawn()
 	}
 }
 
-func (k *Kitten) Start() {
-	k.loop.Add(1)
-	go func() {
-		defer k.loop.Done()
-		k.run()
-	}()
-	k.poke()
+func (k *Kitten) spawn() {
+	c, err := k.scout.dialOne(k.ctx)
+	k.mu.Lock()
+	k.flying--
+	if err != nil {
+		k.fails++
+		k.hold = time.Now().Add(500 * time.Millisecond << uint(min(k.fails, 6)))
+	} else {
+		k.fails = 0
+	}
+	k.mu.Unlock()
+	if err != nil {
+		if k.ctx.Err() == nil {
+			k.logger.Warn("couldn't open a tunnel; will keep trying", "err", err)
+		}
+		return
+	}
+	k.pool.add(c)
+	if k.firstUp.CompareAndSwap(false, true) {
+		k.logger.Info("first tunnel is up")
+	}
 }
 
-const abortWait = 3 * time.Second
+func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
+	if c := k.pool.pick(); c != nil {
+		k.mu.Lock()
+		k.hits++
+		k.mu.Unlock()
+		return c, nil
+	}
+	k.mu.Lock()
+	k.miss++
+	k.misses++
+	k.mu.Unlock()
+	c, err := k.scout.race(ctx, k.tuneNow.Load().raceN)
+	if err != nil {
+		return nil, err
+	}
+	k.pool.add(c)
+	return c, nil
+}
+
+func (k *Kitten) openStream(ctx context.Context, kind byte, addr []byte) (*nmux.Stream, *carrier, error) {
+	var finalErr error
+	for i := 0; i < 2; i++ {
+		c, err := k.lease(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		st, err := c.sess.Open(kind, addr)
+		if err == nil {
+			k.poke()
+			return st, c, nil
+		}
+		finalErr = err
+		k.pool.drop(c)
+	}
+	return nil, nil, finalErr
+}
+
+func (k *Kitten) beginSession(app net.Conn) (*sessionRef, bool) {
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	if k.closing {
+		return nil, false
+	}
+	ref := &sessionRef{app: app}
+	k.active[ref] = struct{}{}
+	k.work.Add(1)
+	return ref, true
+}
+
+func (k *Kitten) endSession(ref *sessionRef) {
+	k.smu.Lock()
+	delete(k.active, ref)
+	k.smu.Unlock()
+	k.work.Done()
+}
+
+func (k *Kitten) abortSessions() {
+	k.smu.Lock()
+	refs := make([]*sessionRef, 0, len(k.active))
+	for r := range k.active {
+		refs = append(refs, r)
+	}
+	k.smu.Unlock()
+	for _, r := range refs {
+		r.abort()
+	}
+}
 
 func (k *Kitten) Shutdown(timeout time.Duration) {
 	k.smu.Lock()
@@ -424,82 +505,21 @@ func (k *Kitten) Shutdown(timeout time.Duration) {
 	done := make(chan struct{})
 	go func() {
 		k.loop.Wait()
-		k.sessions.Wait()
+		k.work.Wait()
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(timeout):
-		k.logger.Warn("some sessions were still running when the shutdown wait ran out; closing them", "waited", timeout)
+		k.logger.Warn("some sessions outlived the shutdown wait; closing them")
 		k.abortSessions()
 		select {
 		case <-done:
-		case <-time.After(abortWait):
-			k.logger.Error("some sessions did not stop even after being closed; giving up on them")
+		case <-time.After(maxDrain):
+			k.logger.Error("some sessions refused to stop")
 		}
 	}
 	k.pool.closeAll()
-}
-
-func (k *Kitten) lease(ctx context.Context) (*purrConn, error) {
-	if mc, uses, ok := k.pool.take(); ok {
-		k.mu.Lock()
-		k.hits++
-		k.mu.Unlock()
-		return k.fresh(&purrConn{mc: mc, home: k.pool, uses: uses + 1}), nil
-	}
-	k.mu.Lock()
-	k.miss++
-	k.misses++
-	k.mu.Unlock()
-	mc, err := k.scout.race(ctx, k.tuneNow.Load().raceN)
-	if err != nil {
-		return nil, err
-	}
-	return k.fresh(&purrConn{mc: mc, home: k.pool, uses: 1}), nil
-}
-
-func (k *Kitten) drainWindow() time.Duration {
-	d := clientDrain
-	if rtt := time.Duration(k.scout.avgRTT()) * 2; rtt > d {
-		d = min(rtt, maxDrain)
-	}
-	return d
-}
-
-func (k *Kitten) fresh(pc *purrConn) *purrConn {
-	if !pc.mc.Life.Drawn() {
-		pc.mc.Life = newLife(k.cfg.PoolMaxUses)
-	}
-	return pc
-}
-
-func (k *Kitten) dialTCP(ctx context.Context, host string, port uint16) (*purrConn, error) {
-	hello, err := HelloBytes(host, port)
-	if err != nil {
-		return nil, err
-	}
-	pc, err := k.lease(ctx)
-	if err != nil {
-		return nil, err
-	}
-	pc.first = hello
-	pc.inner = tlsLike(strconv.Itoa(int(port)))
-	if !pc.mc.Sealed {
-		pc.first = append(MakeProof(k.scout.id, pc.mc.Bind), hello...)
-		pc.mc.Sealed = true
-	}
-	return pc, nil
-}
-
-func (k *Kitten) flight(first int, inner bool) (plan []Range, pad bool, fill time.Duration) {
-	if len(k.plan) == 0 {
-		return personaPlan(true, inner, first), true, personaFill
-	}
-	plan = append([]Range(nil), k.plan...)
-	plan[0].Min = max(plan[0].Min, first)
-	plan[0].Max = max(plan[0].Max, plan[0].Min)
-	return plan, false, k.cfg.ShapeWait.D()
 }
 
 func (k *Kitten) ServeSOCKS5(ctx context.Context, listenAddr string) error {
@@ -509,15 +529,13 @@ func (k *Kitten) ServeSOCKS5(ctx context.Context, listenAddr string) error {
 		return err
 	}
 	k.logger.Info("SOCKS5 proxy is listening", "addr", ln.Addr().String())
-
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
-
 	var pause acceptPause
 	for {
-		conn, err := ln.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -531,17 +549,17 @@ func (k *Kitten) ServeSOCKS5(ctx context.Context, listenAddr string) error {
 			continue
 		}
 		pause.reset()
-		if tc, ok := conn.(*net.TCPConn); ok {
+		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetKeepAlive(true)
 		}
-		ref, ok := k.beginSession(conn)
+		ref, ok := k.beginSession(c)
 		if !ok {
-			_ = conn.Close()
+			_ = c.Close()
 			continue
 		}
 		go func() {
 			defer k.endSession(ref)
-			k.handleSocks(ctx, conn, ref)
+			k.handleSocks(ctx, c, ref)
 		}()
 	}
 }
@@ -552,26 +570,9 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 	defer cancel()
 	ref.mu.Lock()
 	ref.cancel = cancel
-	aborted := ref.aborted
 	ref.mu.Unlock()
-	if aborted {
-		return
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			k.logger.Error("recovered from a crash while serving a SOCKS5 connection", "err", r)
-		}
-	}()
-
 	_ = app.SetDeadline(time.Now().Add(k.cfg.HandshakeTimeout.D()))
 	req, err := SocksRequest(app)
-	if err == nil && req.cmd == 1 {
-		if req.host == uotHost {
-			err = errProto
-		} else {
-			_, err = app.Write(replyOK)
-		}
-	}
 	_ = app.SetDeadline(time.Time{})
 	if err != nil {
 		k.logger.Debug("socks5 handshake failed", "remote", app.RemoteAddr().String(), "err", err)
@@ -581,156 +582,176 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 		k.handleUDP(ctx, app, ref, req)
 		return
 	}
-	host, port := req.host, req.port
-	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
-	k.logger.Debug("nakis tcp", "remote", app.RemoteAddr().String(), "target", target)
-
+	addr, err := protocol.EncodeAddr(req.host, req.port)
+	if err != nil {
+		_, _ = app.Write(replyNoAdr)
+		return
+	}
 	k.mu.Lock()
 	k.used++
 	k.mu.Unlock()
-
-	pc, err := k.dialTCP(ctx, host, port)
+	st, _, err := k.openStream(ctx, nmux.KindStream, addr)
 	if err != nil {
 		if ctx.Err() == nil {
-			k.logger.Warn("couldn't reach "+target+" through the tunnel", "err", err)
+			k.logger.Warn("couldn't reach "+req.host+":"+strconv.Itoa(int(req.port))+" through the tunnel", "err", err)
 		}
+		_, _ = app.Write(replyBad)
 		return
 	}
-	if !ref.Bind(pc.mc) {
-		_ = pc.mc.Close()
+	if !ref.bind(st) {
+		_ = st.Abort()
 		return
 	}
-	k.shuttle(app, pc, target)
-	pc.release()
+	if _, err := app.Write(replyOK); err != nil {
+		abortStream(st)
+		return
+	}
+	rstream := &replyStream{Conn: st, cli: k}
+	Relay(app, rstream)
 }
 
-type purrPool struct {
-	maxSize int
-	maxAge  time.Duration
-	maxUses int
-
-	mu     sync.Mutex
-	idle   []purrItem
-	closed bool
-}
-
-type purrItem struct {
-	mc      *Tunnel
-	watch   *IdleWatch
-	expires time.Time
-	uses    int
-}
-
-func newPurrPool(maxSize int, maxAge time.Duration, maxUses int) *purrPool {
-	return &purrPool{maxSize: maxSize, maxAge: maxAge, maxUses: maxUses}
-}
-
-func (p *purrPool) take() (*Tunnel, int, bool) {
-	var stale []*Tunnel
-	defer func() {
-		for _, mc := range stale {
-			_ = mc.Close()
+func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, req socksReq) {
+	local, lok := app.LocalAddr().(*net.TCPAddr)
+	remote, rok := app.RemoteAddr().(*net.TCPAddr)
+	if !lok || !rok {
+		_, _ = app.Write(replyBad)
+		return
+	}
+	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: local.IP})
+	if err != nil {
+		_, _ = app.Write(replyBad)
+		return
+	}
+	defer relay.Close()
+	k.mu.Lock()
+	k.used++
+	k.mu.Unlock()
+	st, _, err := k.openStream(ctx, nmux.KindDatagram, nil)
+	if err != nil {
+		_, _ = app.Write(replyBad)
+		return
+	}
+	if !ref.bind(st) {
+		_ = st.Abort()
+		return
+	}
+	if _, err := app.Write(socksBound(local.IP, relay.LocalAddr().(*net.UDPAddr).Port)); err != nil {
+		abortStream(st)
+		return
+	}
+	var peer atomic.Pointer[net.UDPAddr]
+	var wantPort uint16
+	if ip, err := netip.ParseAddr(req.host); err == nil && !ip.IsUnspecified() {
+		wantPort = req.port
+	}
+	upDone := make(chan struct{})
+	go func() {
+		defer close(upDone)
+		buf := make([]byte, 0xffff+300)
+		for {
+			n, from, err := relay.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if !from.IP.Equal(remote.IP) {
+				continue
+			}
+			cur := peer.Load()
+			if cur == nil {
+				if wantPort != 0 && uint16(from.Port) != wantPort {
+					continue
+				}
+				peer.CompareAndSwap(nil, from)
+				cur = peer.Load()
+			}
+			if cur.Port != from.Port {
+				continue
+			}
+			host, port, data, ok := parseSocksUDP(buf[:n])
+			if !ok || port == 0 {
+				continue
+			}
+			d, err := protocol.EncodeDatagram(host, port, data)
+			if err != nil {
+				continue
+			}
+			if err := st.WriteDatagram(d); err != nil {
+				return
+			}
 		}
 	}()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := time.Now()
-	for len(p.idle) > 0 {
-		it := p.idle[len(p.idle)-1]
-		p.idle = p.idle[:len(p.idle)-1]
-		if now.Before(it.expires) && it.watch.Stop() {
-			return it.mc, it.uses, true
+	downDone := make(chan struct{})
+	go func() {
+		defer close(downDone)
+		for {
+			_ = st.SetReadDeadline(time.Now().Add(udpTimeout))
+			p, err := st.ReadDatagram()
+			if err != nil {
+				k.pingHint(err)
+				return
+			}
+			to := peer.Load()
+			if to == nil {
+				continue
+			}
+			host, port, data, err := protocol.DecodeDatagram(p)
+			if err != nil {
+				continue
+			}
+			out, ok := socksUDPReply(host, port, data)
+			if !ok {
+				continue
+			}
+			_, _ = relay.WriteToUDP(out, to)
 		}
-		stale = append(stale, it.mc)
+	}()
+	ctlDone := make(chan struct{})
+	go func() {
+		defer close(ctlDone)
+		_, _ = io.Copy(io.Discard, app)
+	}()
+	select {
+	case <-ctlDone:
+	case <-downDone:
+	case <-upDone:
+	case <-ctx.Done():
 	}
-	return nil, 0, false
+	_ = relay.Close()
+	<-upDone
+	_ = st.CloseWrite()
+	_ = st.Close()
+	<-downDone
+	<-ctlDone
 }
 
-func (p *purrPool) put(mc *Tunnel, uses int) {
-	if p.maxUses > 0 && uses >= p.maxUses {
-		_ = mc.Close()
-		return
-	}
-	p.mu.Lock()
-	if p.closed || len(p.idle) >= p.maxSize {
-		p.mu.Unlock()
-		_ = mc.Close()
-		return
-	}
-	p.idle = append(p.idle, purrItem{mc: mc, watch: mc.Watch(), expires: time.Now().Add(p.maxAge), uses: uses})
-	p.mu.Unlock()
+type replyStream struct {
+	net.Conn
+	cli  *Kitten
+	once sync.Once
+	err  error
 }
 
-func (p *purrPool) sweep() {
-	var stale []*Tunnel
-	p.mu.Lock()
-	now := time.Now()
-	keep := p.idle[:0]
-	for _, it := range p.idle {
-		if now.Before(it.expires) && !it.watch.Dead() {
-			keep = append(keep, it)
-		} else {
-			stale = append(stale, it.mc)
-		}
+func (r *replyStream) Read(p []byte) (int, error) {
+	r.once.Do(func() { r.err = protocol.ReadReply(r.Conn) })
+	if r.err != nil {
+		return 0, r.err
 	}
-	clear(p.idle[len(keep):])
-	p.idle = keep
-	p.mu.Unlock()
-	for _, mc := range stale {
-		_ = mc.Close()
+	return r.Conn.Read(p)
+}
+
+func (r *replyStream) CloseWrite() error {
+	if c, ok := r.Conn.(halfCloser); ok {
+		return c.CloseWrite()
 	}
+	return r.Conn.Close()
 }
 
-func (p *purrPool) size() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.idle)
-}
-
-func (p *purrPool) closeAll() {
-	p.mu.Lock()
-	p.closed = true
-	all := p.idle
-	p.idle = nil
-	p.mu.Unlock()
-	for _, it := range all {
-		_ = it.mc.Close()
+func (r *replyStream) Abort() error {
+	if a, ok := r.Conn.(aborter); ok {
+		return a.Abort()
 	}
+	return r.Conn.Close()
 }
-
-type purrConn struct {
-	mc      *Tunnel
-	home    *purrPool
-	uses    int
-	first   []byte
-	inner   bool
-	napSent atomic.Bool
-	napSeen atomic.Bool
-	broken  atomic.Bool
-}
-
-func (p *purrConn) release() {
-	if p.broken.Load() || !p.napSent.Load() || !p.napSeen.Load() || p.mc.Dirty() || p.mc.Life.Spent(p.uses, p.mc.Moved()) {
-		_ = p.mc.Close()
-		return
-	}
-	_ = p.mc.SetDeadline(time.Time{})
-	p.home.put(p.mc, p.uses)
-}
-
-const (
-	spawnCap    = 16
-	raceStep    = 50 * time.Millisecond
-	dnsTTL      = 30 * time.Second
-	clientDrain = 500 * time.Millisecond
-	maxDrain    = 5 * time.Second
-)
-
-const (
-	scoreCap = 4096
-)
-
-var errSkipped = errors.New("dial skipped")
 
 type hostPort struct{ host, port string }
 
@@ -747,8 +768,8 @@ type scout struct {
 	tlsCfg    *tls.Config
 	handshake time.Duration
 	step      time.Duration
-	dns       *NameCache
-	spare     func(*Tunnel)
+	dns       *resolver.NameCache
+	spare     func(*carrier)
 
 	bookMu sync.Mutex
 	book   map[string]*scoreCard
@@ -820,7 +841,7 @@ func (s *scout) candidates(ctx context.Context) ([]string, error) {
 			lastErr = err
 			continue
 		}
-		for _, ip := range Interleave(ips) {
+		for _, ip := range resolver.Interleave(ips) {
 			addrs = append(addrs, net.JoinHostPort(ip, sv.port))
 		}
 	}
@@ -842,12 +863,8 @@ func (s *scout) candidates(ctx context.Context) ([]string, error) {
 	return addrs, nil
 }
 
-func (s *scout) secure(ctx context.Context, raw net.Conn) (*Tunnel, error) {
-	if s.tlsCfg == nil {
-		return WrapTunnel(raw, nil), nil
-	}
-	b := NewBatcher(raw)
-	tc := tls.Client(b, s.tlsCfg)
+func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
+	tc := tls.Client(raw, s.tlsCfg)
 	hctx, cancel := context.WithTimeout(ctx, s.handshake)
 	err := tc.HandshakeContext(hctx)
 	cancel()
@@ -859,12 +876,17 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*Tunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	mc := WrapTunnel(tc, b)
-	mc.Bind = bind
-	return mc, nil
+	_ = tc.SetWriteDeadline(time.Now().Add(s.handshake))
+	_, err = tc.Write(protocol.Tag(s.id, bind))
+	_ = tc.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	sess := nmux.Client(tc)
+	return &carrier{sess: sess, opened: time.Now()}, nil
 }
 
-func (s *scout) dialTo(ctx context.Context, addr string) (*Tunnel, error) {
+func (s *scout) dialTo(ctx context.Context, addr string) (*carrier, error) {
 	start := time.Now()
 	raw, err := s.dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -873,7 +895,7 @@ func (s *scout) dialTo(ctx context.Context, addr string) (*Tunnel, error) {
 		}
 		return nil, err
 	}
-	mc, err := s.secure(ctx, raw)
+	c, err := s.secure(ctx, raw)
 	if err != nil {
 		_ = raw.Close()
 		if ctx.Err() == nil {
@@ -882,19 +904,19 @@ func (s *scout) dialTo(ctx context.Context, addr string) (*Tunnel, error) {
 		return nil, err
 	}
 	s.grade(addr, time.Since(start), true)
-	return mc, nil
+	return c, nil
 }
 
-func (s *scout) dialOne(ctx context.Context) (*Tunnel, error) {
+func (s *scout) dialOne(ctx context.Context) (*carrier, error) {
 	addrs, err := s.candidates(ctx)
 	if err != nil {
 		return nil, err
 	}
 	lastErr := errors.New("all dials failed")
 	for _, a := range addrs {
-		mc, err := s.dialTo(ctx, a)
+		c, err := s.dialTo(ctx, a)
 		if err == nil {
-			return mc, nil
+			return c, nil
 		}
 		lastErr = err
 	}
@@ -902,11 +924,11 @@ func (s *scout) dialOne(ctx context.Context) (*Tunnel, error) {
 }
 
 type raceResult struct {
-	mc  *Tunnel
+	c   *carrier
 	err error
 }
 
-func (s *scout) race(ctx context.Context, width int) (*Tunnel, error) {
+func (s *scout) race(ctx context.Context, width int) (*carrier, error) {
 	addrs, err := s.candidates(ctx)
 	if err != nil {
 		return nil, err
@@ -914,7 +936,6 @@ func (s *scout) race(ctx context.Context, width int) (*Tunnel, error) {
 	if len(addrs) > width {
 		addrs = addrs[:width]
 	}
-
 	raceCtx, cancel := context.WithCancel(ctx)
 	results := make(chan raceResult, len(addrs))
 	for i, addr := range addrs {
@@ -935,17 +956,16 @@ func (s *scout) race(ctx context.Context, width int) (*Tunnel, error) {
 					return
 				}
 			}
-			mc, err := s.dialTo(raceCtx, addr)
-			res = raceResult{mc: mc, err: err}
+			c, err := s.dialTo(raceCtx, addr)
+			res = raceResult{c: c, err: err}
 		}(i, addr)
 	}
-
 	var lastErr error
 	for i := range addrs {
 		r := <-results
 		if r.err == nil {
 			go s.adoptLosers(results, len(addrs)-i-1, cancel)
-			return r.mc, nil
+			return r.c, nil
 		}
 		if !errors.Is(r.err, errSkipped) {
 			lastErr = r.err
@@ -961,232 +981,34 @@ func (s *scout) race(ctx context.Context, width int) (*Tunnel, error) {
 func (s *scout) adoptLosers(results <-chan raceResult, left int, cancel context.CancelFunc) {
 	for ; left > 0; left-- {
 		r := <-results
-		if r.err != nil || r.mc == nil {
+		if r.err != nil || r.c == nil {
 			continue
 		}
 		if s.spare != nil {
-			s.spare(r.mc)
+			s.spare(r.c)
 		} else {
-			_ = r.mc.Close()
+			_ = r.c.sess.Close()
 		}
 	}
 	cancel()
 }
 
-type shuttleRun struct {
-	cli    *Kitten
-	app    net.Conn
-	pc     *purrConn
-	target string
-	gate   *Gate
-
-	downDone atomic.Bool
-	appDead  atomic.Bool
-	wg       sync.WaitGroup
-
-	half time.Duration
-	dlMu sync.Mutex
-	stop bool
-}
-
-func (k *Kitten) shuttle(app net.Conn, pc *purrConn, target string) {
-	s := &shuttleRun{cli: k, app: app, pc: pc, target: target, half: k.cfg.HalfCloseTimeout.D()}
-	plan, pad, fill := k.flight(len(pc.first), pc.inner)
-	s.gate = NewGate(GateOptions{
-		Pack:  k.cfg.SendPack,
-		Tail:  k.cfg.SendTail,
-		Quiet: k.cfg.SendQuiet,
-		Head:  Headroom,
-		Plan:  plan,
-		Pad:   pad,
-		Fill:  fill,
-	}, s.send)
-
-	s.wg.Add(2)
-	go s.downstream()
-	go s.upstream()
-	s.wg.Wait()
-
-	s.gate.Close()
-	if !pc.napSent.Load() && !pc.broken.Load() {
-		pc.napSent.Store(true)
-		if err := pc.mc.Nap(); err != nil {
-			pc.broken.Store(true)
+func congestion(name string, logger *slog.Logger) func(string, string, syscall.RawConn) error {
+	if name == "" {
+		return nil
+	}
+	return func(_, _ string, rc syscall.RawConn) error {
+		var serr error
+		if err := rc.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, name)
+		}); err != nil {
+			serr = err
 		}
-	}
-}
-
-func (s *shuttleRun) send(wire []byte, pad int) error {
-	err := s.pc.mc.SendWirePad(wire, pad)
-	if err != nil {
-		s.pc.broken.Store(true)
-	}
-	return err
-}
-
-func (s *shuttleRun) kickApp() {
-	s.dlMu.Lock()
-	s.stop = true
-	_ = s.app.SetReadDeadline(time.Now())
-	s.dlMu.Unlock()
-}
-
-func (s *shuttleRun) armApp() {
-	s.dlMu.Lock()
-	if !s.stop {
-		_ = s.app.SetReadDeadline(time.Now().Add(s.half))
-	}
-	s.dlMu.Unlock()
-}
-
-func (s *shuttleRun) armTunnel() {
-	if !s.pc.napSent.Load() {
-		return
-	}
-	s.dlMu.Lock()
-	defer s.dlMu.Unlock()
-	if s.appDead.Load() {
-		_ = s.pc.mc.SetReadDeadline(time.Now().Add(s.cli.drainWindow()))
-		return
-	}
-	_ = s.pc.mc.SetReadDeadline(time.Now().Add(s.half))
-}
-
-func (s *shuttleRun) deliver(p []byte) {
-	if s.appDead.Load() {
-		return
-	}
-	if _, err := s.app.Write(p); err != nil {
-		s.dlMu.Lock()
-		s.appDead.Store(true)
-		s.dlMu.Unlock()
-		s.kickApp()
-		s.armTunnel()
-		return
-	}
-}
-
-func (s *shuttleRun) downstream() {
-	defer s.wg.Done()
-	defer func() {
-		s.downDone.Store(true)
-		if s.pc.broken.Load() {
-			s.kickApp()
+		if serr != nil && logger != nil {
+			logger.Warn("couldn't switch congestion control", "wanted", name, "err", serr)
 		}
-	}()
-	mc := s.pc.mc
-
-	if err := mc.ReadReply(); err != nil {
-		s.pc.broken.Store(true)
-		var mew *MewError
-		if errors.As(err, &mew) {
-			s.cli.logger.Warn("the server wouldn't connect to "+s.target, "err", err)
-		} else {
-			s.cli.logger.Debug("tunnel reply failed", "target", s.target, "err", err)
-			s.cli.hintOnce(err)
-		}
-		return
-	}
-	if rest := mc.TakePending(); rest != nil {
-		s.deliver(rest)
-		PutBuf(rest)
-	}
-	for {
-		s.armTunnel()
-		p, err := mc.ReadFrame()
-		if err != nil {
-			if errors.Is(err, ErrNap) {
-				s.pc.napSeen.Store(true)
-				if !s.appDead.Load() {
-					CloseWrite(s.app)
-					s.armApp()
-				}
-			} else {
-				s.pc.broken.Store(true)
-			}
-			return
-		}
-		s.deliver(p)
-		PutBuf(p)
+		return nil
 	}
 }
 
-func (s *shuttleRun) upstream() {
-	defer s.wg.Done()
-	buf := GetBuf(PackCap)
-	defer PutBuf(buf)
-
-	s.gate.Feed(s.pc.first)
-	for {
-		if s.downDone.Load() {
-			s.armApp()
-		}
-		n, err := s.app.Read(buf)
-		if n > 0 {
-			s.gate.Feed(buf[:n])
-		}
-		if err != nil {
-			break
-		}
-	}
-	if s.pc.broken.Load() {
-		return
-	}
-	s.gate.Flush()
-	if s.pc.broken.Load() {
-		return
-	}
-	s.pc.napSent.Store(true)
-	if err := s.pc.mc.Nap(); err != nil {
-		s.pc.broken.Store(true)
-		return
-	}
-	s.armTunnel()
-}
-
-var (
-	replyOK     = []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}
-	replyNoCmd  = []byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0}
-	replyNoAddr = []byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0}
-	errProto    = errors.New("socks5: protocol error")
-)
-
-func SocksRequest(c net.Conn) (socksReq, error) {
-	var r socksReq
-	var head [2]byte
-	if _, err := io.ReadFull(c, head[:]); err != nil {
-		return r, err
-	}
-	if head[0] != 5 {
-		return r, errProto
-	}
-	if _, err := io.CopyN(io.Discard, c, int64(head[1])); err != nil {
-		return r, err
-	}
-	if _, err := c.Write([]byte{5, 0}); err != nil {
-		return r, err
-	}
-
-	var req [4]byte
-	if _, err := io.ReadFull(c, req[:]); err != nil {
-		return r, err
-	}
-	if req[0] != 5 {
-		return r, errProto
-	}
-	switch req[3] {
-	case 1, 3, 4:
-	default:
-		_, _ = c.Write(replyNoAddr)
-		return r, fmt.Errorf("socks5: address type %d unsupported", req[3])
-	}
-	a, err := readAddr(c, req[3])
-	if err != nil {
-		return r, err
-	}
-	if req[1] != 1 && req[1] != 3 {
-		_, _ = c.Write(replyNoCmd)
-		return r, fmt.Errorf("socks5: command %d unsupported", req[1])
-	}
-	return socksReq{cmd: req[1], host: a.host, port: a.port}, nil
-}
+var _ = math.MaxInt

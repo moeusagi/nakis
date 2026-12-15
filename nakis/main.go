@@ -6,10 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	. "github.com/n-yarvex/nakis/internal/config"
-	. "github.com/n-yarvex/nakis/internal/link"
-	. "github.com/n-yarvex/nakis/internal/runtime"
-	. "github.com/n-yarvex/nakis/internal/secure"
 	"io"
 	"log/slog"
 	"net"
@@ -20,22 +16,28 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/config"
+	"github.com/n-yarvex/nakis/internal/link"
+	"github.com/n-yarvex/nakis/internal/resolver"
+	"github.com/n-yarvex/nakis/internal/runtime"
+	"github.com/n-yarvex/nakis/internal/secure"
 )
 
 var version = "dev"
 
-const usage = `nakis ` + "(version %s)" + `
+const usage = `nakis (version %s)
 
 usage:
   nakis client -c client.json [-v]     run the local SOCKS5 client
   nakis client -l LINK [-listen ADDR]  run the client straight from a nakis:// link
   nakis server -c server.json [-v]     run the tunnel server
   nakis cert   -name HOST [-out DIR]   make a self-signed certificate and print its pin
-  nakis ech    -public-name HOST [-out DIR]  make an ECH key pair and print both config snippets (or write them to DIR)
-  nakis link   -c client.json [-name N]            turn a client config into a nakis:// link
-  nakis link   -s server.json -host H [-nopin] [-name N] make the share link for a server config
-  nakis link   -d LINK                             decode a link into client.json
-  nakis sub    FILE|URL [-n INDEX]                 list the nodes of a subscription, or print one as client.json
+  nakis ech    -public-name HOST [-out DIR]  make an ECH key pair and print config snippets
+  nakis link   -c client.json [-name N]      turn a client config into a nakis:// link
+  nakis link   -s server.json -host H [-nopin] [-name N]  make a share link for a server
+  nakis link   -d LINK                       decode a link into client.json
+  nakis sub    FILE|URL [-n INDEX]           list nodes or print one as client.json
   nakis version
 `
 
@@ -73,7 +75,6 @@ func setup(name string, args []string, fallback string, extra func(*flag.FlagSet
 		extra(fs)
 	}
 	_ = fs.Parse(args)
-
 	level := new(slog.LevelVar)
 	if *verbose {
 		level.Set(slog.LevelDebug)
@@ -89,29 +90,38 @@ func die(logger *slog.Logger, msg string, err error) {
 	os.Exit(1)
 }
 
+func applyLevel(lv *slog.LevelVar, forced bool, name string) {
+	if forced {
+		return
+	}
+	if l, err := config.ParseLevel(name); err == nil {
+		lv.Set(l)
+	}
+}
+
 func runClient(args []string) {
-	var link, listen *string
+	var linkText, listen *string
 	path, logger, level, forced, ctx, stop := setup("client", args, "/etc/nakis/client.json", func(fs *flag.FlagSet) {
-		link = fs.String("l", "", "nakis:// link to use instead of a config file")
+		linkText = fs.String("l", "", "nakis:// link to use instead of a config file")
 		listen = fs.String("listen", "", "listen address when using -l")
 	})
 	defer stop()
-	var cfg ClientConfig
+	var cfg config.ClientConfig
 	var err error
-	if *link != "" {
-		var node Node
-		if node, err = ParseLink(*link); err != nil {
+	if *linkText != "" {
+		var node link.Node
+		if node, err = link.ParseLink(*linkText); err != nil {
 			die(logger, "read link", err)
 		}
 		cfg = node.Config
 		if *listen != "" {
-			cfg.Listen = FixListen(*listen)
+			cfg.Listen = config.FixListen(*listen)
 		}
-	} else if cfg, err = LoadClient(path); err != nil {
+	} else if cfg, err = config.LoadClient(path); err != nil {
 		die(logger, "load client config", err)
 	}
 	applyLevel(level, forced, cfg.LogLevel)
-	k, err := NewKitten(cfg, logger)
+	k, err := runtime.NewKitten(cfg, logger)
 	if err != nil {
 		die(logger, "init client", err)
 	}
@@ -126,12 +136,12 @@ func runClient(args []string) {
 func runServer(args []string) {
 	path, logger, level, forced, ctx, stop := setup("server", args, "/etc/nakis/server.json", nil)
 	defer stop()
-	cfg, err := LoadServer(path)
+	cfg, err := config.LoadServer(path)
 	if err != nil {
 		die(logger, "load server config", err)
 	}
 	applyLevel(level, forced, cfg.LogLevel)
-	l, err := NewLair(cfg, logger)
+	l, err := runtime.NewLair(cfg, logger)
 	if err != nil {
 		die(logger, "init server", err)
 	}
@@ -143,14 +153,20 @@ func runServer(args []string) {
 
 func runCert(args []string) {
 	fs := flag.NewFlagSet("cert", flag.ExitOnError)
-	name := fs.String("name", "", "host name or IP the client will connect to (comma separated for several)")
+	name := fs.String("name", "", "host name or IP the client will connect to (comma separated)")
 	out := fs.String("out", ".", "directory for cert.pem and key.pem")
 	_ = fs.Parse(args)
 	if *name == "" {
 		fmt.Fprintln(os.Stderr, "cert: -name is required")
 		os.Exit(2)
 	}
-	certPEM, keyPEM, pin, err := NewCert(splitNames(*name)...)
+	var names []string
+	for _, n := range strings.Split(*name, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			names = append(names, n)
+		}
+	}
+	certPEM, keyPEM, pin, err := secure.NewCert(names...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cert:", err)
 		os.Exit(1)
@@ -182,13 +198,13 @@ func runECH(args []string) {
 		fmt.Fprintln(os.Stderr, "ech: -public-name is required")
 		os.Exit(2)
 	}
-	kit, err := NewECH(*public, byte(*id))
+	kit, err := secure.NewECH(*public, byte(*id))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ech:", err)
 		os.Exit(1)
 	}
 	if *out != "" {
-		keys, _ := json.Marshal([]ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}})
+		keys, _ := json.Marshal([]config.ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}})
 		if err := os.MkdirAll(*out, 0o755); err != nil {
 			fmt.Fprintln(os.Stderr, "ech:", err)
 			os.Exit(1)
@@ -203,7 +219,7 @@ func runECH(args []string) {
 		}
 		return
 	}
-	server, _ := json.MarshalIndent([]ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
+	server, _ := json.MarshalIndent([]config.ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
 	fmt.Printf("server.json:\n  \"ech_keys\": %s\n\nclient.json:\n  \"ech_config\": %q\n", server, kit.ConfigList)
 }
 
@@ -213,8 +229,8 @@ func runLink(args []string) {
 	spath := fs.String("s", "", "server.json to make a share link from")
 	host := fs.String("host", "", "address clients should connect to (with -s)")
 	sni := fs.String("sni", "", "server name for TLS (with -s; default: host when it is a name)")
-	nopin := fs.Bool("nopin", false, "leave the certificate pin out (for CA-signed certificates that get renewed)")
-	port := fs.Int("port", 0, "public port when it differs from the listen port (with -s)")
+	nopin := fs.Bool("nopin", false, "leave the certificate pin out")
+	port := fs.Int("port", 0, "public port when it differs from the listen port")
 	name := fs.String("name", "", "node name shown in the client")
 	dec := fs.String("d", "", "link to decode")
 	_ = fs.Parse(args)
@@ -224,7 +240,7 @@ func runLink(args []string) {
 	}
 	switch {
 	case *dec != "":
-		node, err := ParseLink(*dec)
+		node, err := link.ParseLink(*dec)
 		if err != nil {
 			fail(err)
 		}
@@ -233,7 +249,7 @@ func runLink(args []string) {
 		if *host == "" {
 			fail(errors.New("-host is required with -s"))
 		}
-		sc, err := LoadServer(*spath)
+		sc, err := config.LoadServer(*spath)
 		if err != nil {
 			fail(err)
 		}
@@ -241,7 +257,7 @@ func runLink(args []string) {
 		if serverName == "" && net.ParseIP(*host) == nil {
 			serverName = *host
 		}
-		cc, err := LinkFromServer(sc, *host, serverName, *port)
+		cc, err := link.LinkFromServer(sc, *host, serverName, *port)
 		if err != nil {
 			fail(err)
 		}
@@ -251,17 +267,17 @@ func runLink(args []string) {
 				fail(err)
 			}
 		}
-		out, err := FormatLink(cc, *name)
+		out, err := link.FormatLink(cc, *name)
 		if err != nil {
 			fail(err)
 		}
 		fmt.Println(out)
 	case *cpath != "":
-		cc, err := LoadClient(*cpath)
+		cc, err := config.LoadClient(*cpath)
 		if err != nil {
 			fail(err)
 		}
-		out, err := FormatLink(cc, *name)
+		out, err := link.FormatLink(cc, *name)
 		if err != nil {
 			fail(err)
 		}
@@ -271,7 +287,7 @@ func runLink(args []string) {
 	}
 }
 
-func printClientJSON(n Node) {
+func printClientJSON(n link.Node) {
 	out, _ := json.MarshalIndent(n.Config, "", "  ")
 	fmt.Println(string(out))
 }
@@ -305,7 +321,7 @@ func runSub(args []string) {
 		fmt.Fprintln(os.Stderr, "sub:", err)
 		os.Exit(1)
 	}
-	nodes, errs := ParseSubscription(body)
+	nodes, errs := link.ParseSubscription(body)
 	for _, e := range errs {
 		fmt.Fprintln(os.Stderr, "sub: skipped:", e)
 	}
@@ -326,27 +342,4 @@ func runSub(args []string) {
 	}
 }
 
-func splitNames(s string) []string {
-	var out []string
-	cur := ""
-	for _, r := range s + "," {
-		if r == ',' {
-			if cur != "" {
-				out = append(out, cur)
-			}
-			cur = ""
-			continue
-		}
-		cur += string(r)
-	}
-	return out
-}
-
-func applyLevel(lv *slog.LevelVar, forced bool, name string) {
-	if forced {
-		return
-	}
-	if l, err := ParseLevel(name); err == nil {
-		lv.Set(l)
-	}
-}
+var _ = resolver.Interleave
