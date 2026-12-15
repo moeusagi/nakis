@@ -557,6 +557,11 @@ func (s *Session) ping(now int64) {
 }
 
 func (s *Session) sendPing(now int64) uint64 {
+	s.pingMu.Lock()
+	if s.pings == nil {
+		s.pings = make(map[uint64]int64)
+	}
+	s.pingMu.Unlock()
 	seq := s.pingSeq.Add(1)
 	s.pingMu.Lock()
 	s.pings[seq] = now
