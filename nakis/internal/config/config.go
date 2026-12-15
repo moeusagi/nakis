@@ -66,7 +66,6 @@ type ClientConfig struct {
 	ShapeWait        Span     `json:"shape_wait"`
 	HalfCloseTimeout Span     `json:"half_close_timeout"`
 	TLS              bool     `json:"tls"`
-	AllowInsecure    bool     `json:"allow_insecure"`
 	SNI              string   `json:"sni"`
 	TLSPins          []string `json:"tls_pins"`
 	ECHConfig        string   `json:"ech_config"`
@@ -293,7 +292,7 @@ func (c *ClientConfig) Tidy() error {
 	if !c.TLS {
 		return errors.New("plaintext mode is gone; tls must stay enabled")
 	}
-	if c.SNI == "" && len(c.TLSPins) == 0 && !c.AllowInsecure {
+	if c.SNI == "" && len(c.TLSPins) == 0 {
 		return errors.New("tls needs \"sni\", \"tls_pins\" or allow_insecure")
 	}
 	if c.ECHConfig != "" && c.SNI == "" {

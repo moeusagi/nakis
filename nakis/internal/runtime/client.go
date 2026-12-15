@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -332,10 +333,9 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		logger = slog.Default()
 	}
 	tlsCfg, err := secure.TLSClientConfig(secure.ClientOptions{
-		ServerName:    cfg.SNI,
-		Pins:          cfg.TLSPins,
-		ECHConfig:     cfg.ECHConfig,
-		AllowInsecure: cfg.AllowInsecure,
+		ServerName: cfg.SNI,
+		Pins:       cfg.TLSPins,
+		ECHConfig:  cfg.ECHConfig,
 	})
 	if err != nil {
 		return nil, err
@@ -707,7 +707,12 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	k.mu.Lock()
 	k.used++
 	k.mu.Unlock()
-	st, _, err := k.openStream(ctx, nmux.KindDatagram, nil)
+	addr, err := protocol.EncodeAddr(protocol.UoTHost, 0)
+	if err != nil {
+		_, _ = app.Write(replyBad)
+		return
+	}
+	st, _, err := k.openStream(ctx, nmux.KindStream, addr)
 	if err != nil {
 		_, _ = app.Write(replyBad)
 		return
@@ -733,6 +738,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	go func() {
 		defer close(upDone)
 		buf := make([]byte, 0xffff+300)
+		var wmu sync.Mutex
 		for {
 			n, from, err := relay.ReadFromUDP(buf)
 			if err != nil {
@@ -756,16 +762,16 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 			if !ok || port == 0 {
 				continue
 			}
-			d, err := protocol.EncodeDatagram(host, port, data)
+			rec, err := protocol.EncodeUDPRecord(host, port, data)
 			if err != nil {
 				continue
 			}
 			active.Store(time.Now().UnixNano())
 			idleTimeout.Store(int64(udpIdle(time.Duration(idleTimeout.Load()), int(port))))
-			if len(d) > nmux.MaxDatagram {
-				continue
-			}
-			if err := st.WriteDatagram(d); err != nil {
+			wmu.Lock()
+			_, err = st.Write(rec)
+			wmu.Unlock()
+			if err != nil {
 				return
 			}
 		}
@@ -773,24 +779,21 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	downDone := make(chan struct{})
 	go func() {
 		defer close(downDone)
+		br := bufio.NewReaderSize(st, 32<<10)
+		buf := make([]byte, 0x10000)
 		for {
 			timeout := time.Duration(idleTimeout.Load())
 			_ = st.SetReadDeadline(time.Unix(0, active.Load()).Add(timeout))
-			p, err := st.ReadDatagram()
+			host, port, data, err := protocol.ReadUDPRecord(br, buf)
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, active.Load())) < time.Duration(idleTimeout.Load()) {
 					continue
 				}
-				k.pingHint(err)
 				return
 			}
 			active.Store(time.Now().UnixNano())
 			to := peer.Load()
 			if to == nil {
-				continue
-			}
-			host, port, data, err := protocol.DecodeDatagram(p)
-			if err != nil {
 				continue
 			}
 			out, ok := socksUDPReply(host, port, data)

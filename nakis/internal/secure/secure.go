@@ -24,10 +24,9 @@ import (
 )
 
 type ClientOptions struct {
-	ServerName    string
-	Pins          []string
-	ECHConfig     string
-	AllowInsecure bool
+	ServerName string
+	Pins       []string
+	ECHConfig  string
 }
 
 type ServerOptions struct {
@@ -70,12 +69,8 @@ func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 	}
 
 	if len(o.Pins) == 0 {
-		if o.AllowInsecure {
-			cfg.InsecureSkipVerify = true
-			return cfg, nil
-		}
 		if o.ServerName == "" {
-			return nil, errors.New("tls needs sni, tls_pins or allow_insecure")
+			return nil, errors.New("tls needs sni or tls_pins")
 		}
 		return cfg, nil
 	}

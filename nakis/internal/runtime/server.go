@@ -292,6 +292,10 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 		_ = st.CloseWrite()
 		return
 	}
+	if host == protocol.UoTHost {
+		l.handleUoT(ctx, st)
+		return
+	}
 	target := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	dctx, cancel := context.WithTimeout(ctx, l.cfg.DialTimeout.D())
 	defer cancel()

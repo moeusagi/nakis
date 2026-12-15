@@ -193,3 +193,44 @@ func netJoin(host string, port uint16) string {
 	}
 	return host + ":" + strconv.Itoa(int(port))
 }
+
+const UoTHost = "udp.nakis.arpa"
+
+func EncodeUDPRecord(host string, port uint16, data []byte) ([]byte, error) {
+	addr, err := EncodeAddr(host, port)
+	if err != nil {
+		return nil, err
+	}
+	n := len(addr) + len(data)
+	if n <= 0 || n > 1<<20 {
+		return nil, errors.New("nakis: udp record too large")
+	}
+	b := make([]byte, 0, 4+n)
+	b = binary.BigEndian.AppendUint32(b, uint32(n))
+	b = append(b, addr...)
+	return append(b, data...), nil
+}
+
+func ReadUDPRecord(r io.Reader, buf []byte) (string, uint16, []byte, error) {
+	var h [4]byte
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return "", 0, nil, err
+	}
+	n := int(binary.BigEndian.Uint32(h[:]))
+	if n <= 0 || n > 1<<20 {
+		return "", 0, nil, errors.New("nakis: bad udp record length")
+	}
+	if cap(buf) < n {
+		buf = make([]byte, n)
+	} else {
+		buf = buf[:n]
+	}
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return "", 0, nil, err
+	}
+	host, port, ln, err := DecodeAddr(buf)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	return host, port, buf[ln:], nil
+}

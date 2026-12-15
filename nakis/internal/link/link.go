@@ -29,7 +29,7 @@ type Node struct {
 	Config config.ClientConfig
 }
 
-var linkKeys = []string{"v", "tls", "sni", "pin", "insecure", "ech", "alt", "race", "pool", "ka", "cc", "streams"}
+var linkKeys = []string{"v", "tls", "sni", "pin", "ech", "alt", "race", "pool", "ka", "cc", "streams"}
 
 func rngText(r [][2]int) string { return "" }
 
@@ -68,9 +68,6 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	q := map[string]string{}
 	if !c.TLS {
 		return "", errors.New("plaintext mode is gone")
-	}
-	if c.AllowInsecure {
-		q["insecure"] = "1"
 	}
 	if sni != "" {
 		q["sni"] = sni
@@ -180,9 +177,6 @@ func ParseLink(link string) (Node, error) {
 		return n, errors.New("plaintext link is no longer accepted")
 	}
 	c.TLS = true
-	if q.Get("insecure") == "1" {
-		c.AllowInsecure = true
-	}
 	if s := q.Get("sni"); s != "" {
 		if c.SNI, err = config.NormHost(s); err != nil {
 			return n, fmt.Errorf("sni: %w", err)
