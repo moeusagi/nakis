@@ -142,7 +142,6 @@ func (l *Lair) Serve(ctx context.Context, ln net.Listener) error {
 		}
 		mark, ok := l.track(c)
 		if !ok {
-			l.logger.Debug("TLS 握手没对上眼神，客户端可能迷路啦", "remote", raw.RemoteAddr().String())
 			<-l.slots
 			_ = c.Close()
 			continue
@@ -240,6 +239,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	tuneConn(raw)
 	tc, br, bind, ok := l.welcome(ctx, raw)
 	if !ok {
+		l.logger.Debug("TLS 握手没对上眼神，客户端可能迷路啦", "remote", raw.RemoteAddr().String())
 		return
 	}
 	defer tc.Close()
