@@ -99,7 +99,7 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 	var rmu sync.Mutex
 	resolved := map[string]netip.Addr{}
 	for {
-		_ = st.SetReadDeadline(time.Now().Add(l.cfg.UDPIdleTimeout.D()))
+		_ = st.SetReadDeadline(time.Now().Add(udpIdleDefault))
 		host, port, data, err := protocol.ReadUDPRecord(br, buf)
 		if err != nil {
 			return

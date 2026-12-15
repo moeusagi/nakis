@@ -50,7 +50,6 @@ type controller struct {
 	shapeAt  int
 	pack     int
 	tail     int
-	quiet    int
 	lull     time.Duration
 	stats    snapshot
 	history  *ring[Sample]
@@ -94,7 +93,6 @@ func newController(o Options) *controller {
 		shape:   o.Shape,
 		pack:    o.Pack,
 		tail:    o.Tail,
-		quiet:   o.Quiet,
 		lull:    o.Lull,
 	}
 }

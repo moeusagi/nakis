@@ -30,12 +30,6 @@
 #   NAKIS_TLS_MODE=self|own
 #   NAKIS_CERT_SRC=<证书文件> NAKIS_KEY_SRC=<私钥文件>   （own 模式）
 #   NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
-#   NAKIS_DNS=1.1.1.1,8.8.8.8  NAKIS_ALLOW_PRIVATE=true|false  NAKIS_MAX_CONNS=4096
-#   NAKIS_KEEPALIVE=15s  NAKIS_CONGESTION=bbr  NAKIS_LOG_LEVEL=info|debug|warn|error
-#   NAKIS_DIAL_TIMEOUT NAKIS_HANDSHAKE_TIMEOUT NAKIS_IDLE_TIMEOUT NAKIS_SHUTDOWN_TIMEOUT
-#   NAKIS_HALF_CLOSE_TIMEOUT=2m  半关闭后另一个方向最多空闲多久（超过就收尾）
-#   NAKIS_UDP=true|false  是否承载 UDP（UoT）   NAKIS_UDP_IDLE_TIMEOUT=5m
-#   NAKIS_SEND_PACK NAKIS_SEND_TAIL NAKIS_SEND_QUIET NAKIS_MERGE_PACK NAKIS_MAX_QUEUE
 # 其他：
 #   NAKIS_YES=1          不提问，全部用环境变量 / 当前值 / 默认值
 #   NAKIS_ADVANCED=1     交互时直接进入高级参数（否则会先问你要不要）
@@ -130,30 +124,20 @@ validate() {
 
 # ---------------------------------------------------------------- 设置 ----
 
-KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC
-      DNS ALLOW_PRIVATE MAX_CONNS KEEPALIVE CONGESTION LOG_LEVEL
-      DIAL_TIMEOUT HANDSHAKE_TIMEOUT IDLE_TIMEOUT SHUTDOWN_TIMEOUT HALF_CLOSE_TIMEOUT
-      UDP UDP_IDLE_TIMEOUT
-      SEND_PACK SEND_TAIL SEND_QUIET MAX_STREAMS SHAPE_WAIT)
+KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DNS ALLOW_PRIVATE UDP LOG_LEVEL)
 
 set_defaults() {
   HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; UUID=; NODE_NAME=nakis
   TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
-  DNS=; ALLOW_PRIVATE=false; MAX_CONNS=4096; KEEPALIVE=15s; CONGESTION=; LOG_LEVEL=info
-  DIAL_TIMEOUT=5s; HANDSHAKE_TIMEOUT=10s; IDLE_TIMEOUT=120s; SHUTDOWN_TIMEOUT=20s
-  HALF_CLOSE_TIMEOUT=120s; UDP=true; UDP_IDLE_TIMEOUT=300s;
-  SEND_PACK=32768; SEND_TAIL=512; SEND_QUIET=4; MAX_STREAMS=1024; SHAPE_WAIT=20ms
+  DNS=; ALLOW_PRIVATE=false; UDP=true; LOG_LEVEL=info
 }
 
 kind_of() {
   case "$1" in
     HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; UUID) echo uuid ;;
     NODE_NAME) echo name ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
-    ECH) echo bit ;; DNS) echo dns ;; ALLOW_PRIVATE|UDP) echo bool ;; MAX_CONNS) echo int:1:1048576 ;;
-    KEEPALIVE|DIAL_TIMEOUT|HANDSHAKE_TIMEOUT|IDLE_TIMEOUT|SHUTDOWN_TIMEOUT|HALF_CLOSE_TIMEOUT|UDP_IDLE_TIMEOUT) echo dur ;;
-    CONGESTION) echo cc ;; LOG_LEVEL) echo level ;;
-    SEND_PACK) echo int:1024:65533 ;; SEND_TAIL) echo int:0:65532 ;; SEND_QUIET) echo int:0:64 ;;
-    MAX_STREAMS) echo int:1:8192 ;; SHAPE_WAIT) echo dur ;;
+    ECH) echo bit ;; DNS) echo dns ;; ALLOW_PRIVATE|UDP) echo bool ;;
+    LOG_LEVEL) echo level ;;
   esac
 }
 
@@ -493,31 +477,17 @@ render_server_json() {
   if [ -n "$DNS" ]; then
     while IFS= read -r d; do
       if [ "$first" = 1 ]; then dns="\"$d\""; first=0; else dns="$dns, \"$d\""; fi
-    done < <(tr ',' '\n' <<<"$DNS")
+    done < <(tr ',' '
+' <<<"$DNS")
   fi
   {
     echo "{"
     echo "  \"listen\": \"$listen\","
     echo "  \"uuid\": \"$UUID\","
     echo "  \"dns\": [$dns],"
-    echo "  \"allow_private\": $ALLOW_PRIVATE,"
-    echo "  \"max_conns\": $MAX_CONNS,"
-    echo "  \"keepalive\": \"$KEEPALIVE\","
-    echo "  \"congestion\": \"$CONGESTION\","
-    echo "  \"log_level\": \"$LOG_LEVEL\","
-    echo "  \"dial_timeout\": \"$DIAL_TIMEOUT\","
-    echo "  \"handshake_timeout\": \"$HANDSHAKE_TIMEOUT\","
-    echo "  \"idle_timeout\": \"$IDLE_TIMEOUT\","
-    echo "  \"shutdown_timeout\": \"$SHUTDOWN_TIMEOUT\","
-    echo "  \"half_close_timeout\": \"$HALF_CLOSE_TIMEOUT\","
     echo "  \"udp\": $UDP,"
-    echo "  \"udp_idle_timeout\": \"$UDP_IDLE_TIMEOUT\","
-    echo "  \"send_pack\": $SEND_PACK,"
-    echo "  \"send_tail\": $SEND_TAIL,"
-    echo "  \"send_quiet\": $SEND_QUIET,"
-    echo "  \"max_streams\": $MAX_STREAMS,"
-    echo "  \"shape_wait\": \"$SHAPE_WAIT\","
-    echo "  \"tls\": true,"
+    echo "  \"allow_private\": $ALLOW_PRIVATE,"
+    echo "  \"log_level\": \"$LOG_LEVEL\","
     echo "  \"tls_cert\": \"$CONF/cert.pem\","
     echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
     if [ "$ECH" = 1 ]; then echo "  \"ech_keys\": $ech_json"; fi
@@ -570,33 +540,6 @@ show_links() {
 
 # ---------------------------------------------------------------- 向导 ----
 
-check_cc() {
-  local avail=
-  [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ] && avail=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control)
-  printf '%s' "$avail"
-}
-
-tune_congestion() {
-  [ -n "$CONGESTION" ] || return 0
-  [ "$(uname -s)" = Linux ] || { warn "拥塞控制只有 Linux 支持，已忽略"; return 0; }
-  local avail allowed
-  avail=$(check_cc)
-  if [[ " $avail " != *" $CONGESTION "* ]] && [ "$UID_NOW" = 0 ]; then
-    modprobe "tcp_$CONGESTION" 2>/dev/null
-    avail=$(check_cc)
-  fi
-  if [[ " $avail " != *" $CONGESTION "* ]]; then
-    warn "系统当前不提供 $CONGESTION（可用：${avail:-未知}），服务会回退到系统默认"
-    return 0
-  fi
-  if [ "$LAYOUT" = system ] && [ -r /proc/sys/net/ipv4/tcp_allowed_congestion_control ]; then
-    allowed=$(cat /proc/sys/net/ipv4/tcp_allowed_congestion_control)
-    if [[ " $allowed " != *" $CONGESTION "* ]]; then
-      sysctl -w "net.ipv4.tcp_allowed_congestion_control=$allowed $CONGESTION" >/dev/null 2>&1 &&
-        { echo "net.ipv4.tcp_allowed_congestion_control=$allowed $CONGESTION" >/etc/sysctl.d/99-nakis.conf; ok "已允许普通服务账号使用 $CONGESTION"; }
-    fi
-  fi
-}
 
 # ---------------------------------------------------------------- 系统调优（2G Swap + BBR）----
 
@@ -763,7 +706,6 @@ do_check() {
     warn "配置里的地址（$HOSTS）和本机公网 IP（$ip）不一致，如果不是 NAT / 转发请用 nakisctl config 修改"
   fi
   local avail; avail=$(check_cc)
-  echo "可用拥塞控制：${avail:-未知}（当前设置：${CONGESTION:-系统默认}）"
   if [[ " $avail " != *" bbr "* ]]; then echo "  提示：本机没有加载 bbr，想用的话先运行：modprobe tcp_bbr"; fi
   if command -v ufw >/dev/null 2>&1; then echo "ufw：$(ufw status 2>/dev/null | head -n1)"; fi
   if command -v firewall-cmd >/dev/null 2>&1; then echo "firewalld：$(firewall-cmd --state 2>/dev/null)"; fi
@@ -1072,7 +1014,6 @@ apply_config() {
   render_server_json || die "写入 server.json 失败"
   ( build_links ) >/dev/null 2>&1 ||
     warn "配置文件已写入，但生成链接没通过校验（多半是 sni / 证书设置不匹配），请用 nakisctl link 查看详情"
-  tune_congestion
 }
 
 wizard() {
@@ -1113,17 +1054,8 @@ wizard() {
   prompt BIND "监听地址（0.0.0.0 = 所有 IPv4；:: = 所有地址）" "" adv
   prompt DNS "解析目标域名用的 DNS 服务器（逗号分隔，留空 = 系统默认）" opt adv
   prompt ALLOW_PRIVATE "是否允许访问内网 / 本机地址（true 有风险：别人可借你的服务器探测内网）" "" adv
-  prompt MAX_CONNS "同时最多多少条隧道连接" "" adv
-  prompt CONGESTION "拥塞控制算法（如 bbr，留空 = 系统默认）" opt adv
-  prompt KEEPALIVE "TCP keepalive 间隔（如 15s）" "" adv
   prompt LOG_LEVEL "日志级别（debug / info / warn / error）" "" adv
-  prompt DIAL_TIMEOUT "连接目标网站的超时" "" adv
-  prompt HANDSHAKE_TIMEOUT "握手超时（等客户端发认证的最长时间）" "" adv
-  prompt IDLE_TIMEOUT "空闲超时" "" adv
-  prompt SHUTDOWN_TIMEOUT "停止服务时等待现有连接收尾的最长时间" "" adv
-  prompt HALF_CLOSE_TIMEOUT "半关闭（一端已发完）后，另一个方向最多空闲多久就收尾" "" adv
   prompt UDP "是否承载 UDP（语音通话 / QUIC / 游戏等，走 UoT；false = 只跑 TCP）" "" adv
-  prompt UDP_IDLE_TIMEOUT "UDP 关联多久没有任何数据就回收" "" adv
 }
 
 main "$@"

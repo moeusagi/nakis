@@ -40,10 +40,8 @@ type Options struct {
 	Hold       int
 	Pack       int
 	Tail       int
-	Quiet      int
 	Lull       time.Duration
 	Shape      []Range
-	ShapeWait  time.Duration
 }
 
 func DefaultOptions() Options {
@@ -59,7 +57,6 @@ func DefaultOptions() Options {
 		Hold:       4,
 		Pack:       20 << 10,
 		Tail:       512,
-		Quiet:      4,
 		Lull:       36 * time.Microsecond,
 	}
 }

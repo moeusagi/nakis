@@ -12,7 +12,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/protocol"
@@ -21,7 +20,7 @@ import (
 
 const (
 	linkScheme  = "nakis://"
-	linkVersion = 2
+	linkVersion = 3
 )
 
 type Node struct {
@@ -29,9 +28,7 @@ type Node struct {
 	Config config.ClientConfig
 }
 
-var linkKeys = []string{"v", "tls", "sni", "pin", "ech", "alt", "race", "pool", "ka", "cc", "streams"}
-
-func rngText(r [][2]int) string { return "" }
+var linkKeys = []string{"v", "sni", "pin", "ech", "alt"}
 
 func escapeValue(s string) string {
 	s = url.QueryEscape(s)
@@ -64,11 +61,7 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("uuid: %w", err)
 	}
-	def := config.DefaultClient()
 	q := map[string]string{}
-	if !c.TLS {
-		return "", errors.New("plaintext mode is gone")
-	}
 	if sni != "" {
 		q["sni"] = sni
 	}
@@ -90,22 +83,6 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	}
 	if len(servers) > 1 {
 		q["alt"] = strings.Join(servers[1:], ",")
-	}
-	num := func(key string, v, d int) {
-		if v != d {
-			q[key] = strconv.Itoa(v)
-		}
-	}
-	num("race", c.RaceCount, def.RaceCount)
-	num("streams", c.MaxStreams, def.MaxStreams)
-	if c.PoolLo != def.PoolLo || c.PoolHi != def.PoolHi {
-		q["pool"] = fmt.Sprintf("%d-%d", c.PoolLo, c.PoolHi)
-	}
-	if c.Keepalive != 0 && c.Keepalive != def.Keepalive {
-		q["ka"] = c.Keepalive.D().String()
-	}
-	if c.Congestion != "" {
-		q["cc"] = c.Congestion
 	}
 	var b strings.Builder
 	b.WriteString(linkScheme)
@@ -129,13 +106,13 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	return b.String(), nil
 }
 
-func ParseLink(link string) (Node, error) {
+func ParseLink(s string) (Node, error) {
 	var n Node
-	link = strings.TrimSpace(link)
-	if !strings.HasPrefix(strings.ToLower(link), linkScheme) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(strings.ToLower(s), linkScheme) {
 		return n, errors.New("not a nakis:// link")
 	}
-	u, err := url.Parse(link)
+	u, err := url.Parse(s)
 	if err != nil {
 		return n, fmt.Errorf("bad link: %w", err)
 	}
@@ -157,11 +134,8 @@ func ParseLink(link string) (Node, error) {
 	}
 	if v := q.Get("v"); v != "" {
 		ver, err := strconv.Atoi(v)
-		if err != nil || ver < 1 {
-			return n, fmt.Errorf("bad version %q", v)
-		}
-		if ver > linkVersion {
-			return n, fmt.Errorf("link version %d is newer than this client understands (%d)", ver, linkVersion)
+		if err != nil || ver < 1 || ver > linkVersion {
+			return n, fmt.Errorf("bad link version %q", v)
 		}
 	}
 	c := config.DefaultClient()
@@ -173,17 +147,13 @@ func ParseLink(link string) (Node, error) {
 	if c.Server, err = config.NormServers(c.Server); err != nil {
 		return n, err
 	}
-	if q.Get("tls") == "0" {
-		return n, errors.New("plaintext link is no longer accepted")
-	}
-	c.TLS = true
-	if s := q.Get("sni"); s != "" {
-		if c.SNI, err = config.NormHost(s); err != nil {
+	if v := q.Get("sni"); v != "" {
+		if c.SNI, err = config.NormHost(v); err != nil {
 			return n, fmt.Errorf("sni: %w", err)
 		}
 	}
-	if p := q.Get("pin"); p != "" {
-		for _, item := range strings.Split(p, ",") {
+	if v := q.Get("pin"); v != "" {
+		for _, item := range strings.Split(v, ",") {
 			norm, err := secure.NormalizePin(item)
 			if err != nil {
 				return n, err
@@ -191,51 +161,13 @@ func ParseLink(link string) (Node, error) {
 			c.TLSPins = append(c.TLSPins, norm)
 		}
 	}
-	if e := q.Get("ech"); e != "" {
-		raw, err := decodeB64(e)
+	if v := q.Get("ech"); v != "" {
+		raw, err := decodeB64(v)
 		if err != nil || len(raw) < 4 {
 			return n, errors.New("ech is not valid base64")
 		}
 		c.ECHConfig = base64.StdEncoding.EncodeToString(raw)
 	}
-	intOf := func(key string, dst *int) error {
-		if v := q.Get(key); v != "" {
-			x, err := strconv.Atoi(v)
-			if err != nil {
-				return fmt.Errorf("%s=%q is not a number", key, v)
-			}
-			*dst = x
-		}
-		return nil
-	}
-	for _, step := range []error{
-		intOf("race", &c.RaceCount),
-		intOf("streams", &c.MaxStreams),
-	} {
-		if step != nil {
-			return n, step
-		}
-	}
-	if d := q.Get("ka"); d != "" {
-		v, err := time.ParseDuration(d)
-		if err != nil {
-			return n, fmt.Errorf("ka=%q is not a duration", d)
-		}
-		c.Keepalive = config.Span(v)
-	}
-	if p := q.Get("pool"); p != "" {
-		lo, hi, ok := strings.Cut(p, "-")
-		if !ok {
-			return n, errors.New("pool wants lo-hi")
-		}
-		a, err1 := strconv.Atoi(lo)
-		b, err2 := strconv.Atoi(hi)
-		if err1 != nil || err2 != nil {
-			return n, errors.New("pool wants lo-hi numbers")
-		}
-		c.PoolLo, c.PoolHi = a, b
-	}
-	c.Congestion = q.Get("cc")
 	if err := c.Tidy(); err != nil {
 		return n, err
 	}
@@ -289,10 +221,6 @@ func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.C
 		}
 	}
 	c.Server = net.JoinHostPort(host, strconv.Itoa(port))
-	c.TLS = s.TLS
-	if !s.TLS {
-		return c, c.Tidy()
-	}
 	c.SNI = sni
 	if s.TLSCert != "" {
 		data, err := os.ReadFile(s.TLSCert)

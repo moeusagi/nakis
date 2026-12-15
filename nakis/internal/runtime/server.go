@@ -58,7 +58,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, cfg.MaxConns), hsSlots: make(chan struct{}, min(cfg.MaxConns, 128)), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Session]struct{}{}}
+	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, maxConnsDefault), hsSlots: make(chan struct{}, handshakeSlotLimit), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Session]struct{}{}}
 	l.tlsCfg, err = secure.TLSServerConfig(secure.ServerOptions{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
 	if err != nil {
 		return nil, err
@@ -73,16 +73,16 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 		ttlLookup = l.resolver.LookupTTL
 	}
 	l.names = resolver.NewNamesWithTTL(60*time.Second, lookup, ttlLookup)
-	l.muxOpts = serverMuxOptions(cfg)
+	l.muxOpts = serverMuxOptions()
 	for _, addr := range cfg.DNS {
 		logger.Info("looking up targets through " + addr)
 	}
-	logger.Info("server ready", "listen", cfg.Listen, "tls", cfg.TLS, "ech_keys", len(cfg.ECHKeys), "max_streams", cfg.MaxStreams)
+	logger.Info("server ready", "listen", cfg.Listen, "ech_keys", len(cfg.ECHKeys))
 	return l, nil
 }
 
 func (l *Lair) ListenAndServe(ctx context.Context) error {
-	lc := net.ListenConfig{Control: congestion(l.cfg.Congestion, l.logger)}
+	lc := net.ListenConfig{Control: congestion("bbr", nil)}
 	ln, err := lc.Listen(ctx, "tcp", l.cfg.Listen)
 	if err != nil {
 		return err
@@ -132,7 +132,7 @@ func (l *Lair) Serve(ctx context.Context, ln net.Listener) error {
 		pause.reset()
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetKeepAlive(true)
-			_ = tc.SetKeepAlivePeriod(l.cfg.Keepalive.D())
+			_ = tc.SetKeepAlivePeriod(keepaliveDefault)
 		}
 		select {
 		case l.slots <- struct{}{}:
@@ -184,7 +184,7 @@ func (l *Lair) drainAll() {
 	select {
 	case <-done:
 		return
-	case <-time.After(l.cfg.ShutdownTimeout.D()):
+	case <-time.After(shutdownTimeoutDefault):
 		l.logger.Warn("some sessions outlived the shutdown wait; closing them")
 	}
 	l.closeConns(false)
@@ -204,7 +204,7 @@ func (a *authConn) Read(p []byte) (int, error) { return a.r.Read(p) }
 
 func (l *Lair) welcome(ctx context.Context, raw net.Conn) (*tls.Conn, *bufio.Reader, []byte, bool) {
 	tc := tls.Server(raw, l.tlsCfg)
-	hctx, cancel := context.WithTimeout(ctx, l.cfg.HandshakeTimeout.D())
+	hctx, cancel := context.WithTimeout(ctx, serverHandshakeTimeout)
 	err := tc.HandshakeContext(hctx)
 	cancel()
 	if err != nil {
@@ -242,7 +242,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		return
 	}
 	defer tc.Close()
-	_ = tc.SetReadDeadline(time.Now().Add(min(l.cfg.HandshakeTimeout.D(), 3*time.Second)))
+	_ = tc.SetReadDeadline(time.Now().Add(min(serverHandshakeTimeout, 3*time.Second)))
 	peek, err := br.Peek(protocol.AuthSize + 1)
 	if err != nil {
 		_ = tc.Close()
@@ -273,7 +273,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		if err != nil {
 			return
 		}
-		if open.Add(1) > int32(l.cfg.MaxStreams) {
+		if open.Add(1) > int32(serverMaxStreams) {
 			_ = st.Abort()
 			open.Add(-1)
 			continue
@@ -311,7 +311,7 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 		return
 	}
 	target := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-	dctx, cancel := context.WithTimeout(ctx, l.cfg.DialTimeout.D())
+	dctx, cancel := context.WithTimeout(ctx, serverDialTimeout)
 	defer cancel()
 	up, err := l.dialTarget(dctx, host, port)
 	if err != nil {
@@ -337,7 +337,7 @@ func (l *Lair) udpAddr(ctx context.Context, host string, lock, unlock func(), ca
 	if ok {
 		return ip, true
 	}
-	rctx, cancel := context.WithTimeout(ctx, l.cfg.DialTimeout.D())
+	rctx, cancel := context.WithTimeout(ctx, serverDialTimeout)
 	defer cancel()
 	list, err := l.names.Resolve(rctx, host)
 	if err != nil {
@@ -445,10 +445,10 @@ func blockedAddr(addr netip.Addr) bool {
 }
 
 func (l *Lair) dialer() *net.Dialer {
-	cc := congestion(l.cfg.Congestion, l.logger)
+	cc := congestion("bbr", nil)
 	return &net.Dialer{
-		Timeout:   l.cfg.DialTimeout.D(),
-		KeepAlive: l.cfg.Keepalive.D(),
+		Timeout:   serverDialTimeout,
+		KeepAlive: keepaliveDefault,
 		Control: func(network, address string, rc syscall.RawConn) error {
 			if !l.cfg.AllowPrivate {
 				if host, _, err := net.SplitHostPort(address); err == nil && isPrivate(host) {

@@ -352,22 +352,22 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		logger: logger,
 		ctx:    ctx,
 		cancel: cancel,
-		pool:   newFurPool(cfg.PoolHi, cfg.MaxStreams),
-		want:   cfg.PoolLo,
+		pool:   newFurPool(poolHiDefault, maxStreamsDefault),
+		want:   poolLoDefault,
 		active: map[*sessionRef]struct{}{},
 		kick:   make(chan struct{}, 1),
 	}
-	k.tuneFast = tuning{poolHi: cfg.PoolHi, raceN: 10}
-	k.tuneMid = tuning{poolHi: cfg.PoolHi, raceN: cfg.RaceCount}
-	k.tuneSlow = tuning{poolHi: min(cfg.PoolLo+8, cfg.PoolHi), raceN: 3}
+	k.tuneFast = tuning{poolHi: poolHiDefault, raceN: 10}
+	k.tuneMid = tuning{poolHi: poolHiDefault, raceN: 3}
+	k.tuneSlow = tuning{poolHi: poolLoDefault + 8, raceN: 3}
 	k.pool.onAdd = k.babysit
-	k.muxOpts = clientMuxOptions(cfg)
+	k.muxOpts = clientMuxOptions()
 	mid := k.tuneMid
 	k.tuneNow.Store(&mid)
 	k.scout = &scout{
 		id:        id,
 		tlsCfg:    tlsCfg,
-		handshake: cfg.HandshakeTimeout.D(),
+		handshake: handshakeTimeoutDefault,
 		step:      raceStep,
 		dns:       resolver.NewNames(dnsTTL, nil),
 		spare: func(c *carrier) {
@@ -379,9 +379,9 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		mux:  k.muxOpts,
 	}
 	k.scout.dialer = net.Dialer{
-		Timeout:   cfg.DialTimeout.D(),
-		KeepAlive: cfg.Keepalive.D(),
-		Control:   congestion(cfg.Congestion, logger),
+		Timeout:   dialTimeoutDefault,
+		KeepAlive: keepaliveDefault,
+		Control:   congestion("bbr", nil),
 	}
 	for _, item := range strings.Split(cfg.Server, ",") {
 		host, port, err := net.SplitHostPort(strings.TrimSpace(item))
@@ -391,7 +391,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		}
 		k.scout.servers = append(k.scout.servers, hostPort{host, port})
 	}
-	logger.Info("client ready", "server", cfg.Server, "tls", cfg.TLS, "ech", cfg.ECHConfig != "", "max_streams", cfg.MaxStreams)
+	logger.Info("client ready", "server", cfg.Server, "ech", cfg.ECHConfig != "")
 	return k, nil
 }
 
@@ -450,35 +450,32 @@ func (k *Kitten) tick() {
 		k.calm = 0
 	default:
 		k.calm++
-		if k.calm >= 10 && k.want > k.cfg.PoolLo && k.want > need*2 {
-			k.want = max(k.want-k.want/8, k.cfg.PoolLo)
+		if k.calm >= 10 && k.want > poolLoDefault && k.want > need*2 {
+			k.want = max(k.want-k.want/8, poolLoDefault)
 			k.calm = 0
 		}
 	}
-	k.want = min(max(k.want, k.cfg.PoolLo), min(k.tuneNow.Load().poolHi, k.cfg.PoolHi))
+	k.want = min(max(k.want, poolLoDefault), min(k.tuneNow.Load().poolHi, poolHiDefault))
 	k.miss = 0
 	now := k.want
 	k.mu.Unlock()
 	if now != prev {
 		k.logger.Debug("carrier want adjusted", "want", now, "was", prev)
 	}
-	k.pool.sweep(k.cfg.PoolMaxAge.D(), 0)
+	k.pool.sweep(poolMaxAgeDefault, 0)
 	k.retune()
 }
 
 func (k *Kitten) topUp() {
-	if k.cfg.NoWarm {
-		return
-	}
 	total, idle := k.pool.counts()
 	k.mu.Lock()
 	if time.Now().Before(k.hold) {
 		k.mu.Unlock()
 		return
 	}
-	target := min(k.want, k.cfg.PoolHi)
+	target := min(k.want, poolHiDefault)
 	n := target - total
-	if n == 0 && idle == 0 && total < k.cfg.PoolHi {
+	if n == 0 && idle == 0 && total < poolHiDefault {
 		n = 1
 	}
 	if n > spawnCap-k.flying {
@@ -667,7 +664,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 	ref.mu.Lock()
 	ref.cancel = cancel
 	ref.mu.Unlock()
-	_ = app.SetDeadline(time.Now().Add(k.cfg.HandshakeTimeout.D()))
+	_ = app.SetDeadline(time.Now().Add(handshakeTimeoutDefault))
 	req, err := SocksRequest(app)
 	_ = app.SetDeadline(time.Time{})
 	if err != nil {
@@ -1157,7 +1154,7 @@ func (k *Kitten) retune() {
 	cur := k.tuneNow.Load()
 	goal := k.pickTuning(fails, total, rate, k.scout.avgRTT())
 	next := tuning{poolHi: approach(cur.poolHi, goal.poolHi), raceN: approach(cur.raceN, goal.raceN)}
-	next.poolHi = min(max(next.poolHi, min(k.cfg.PoolLo+4, k.cfg.PoolHi)), k.cfg.PoolHi)
+	next.poolHi = min(max(next.poolHi, min(poolLoDefault+4, poolHiDefault)), poolHiDefault)
 	next.raceN = min(max(next.raceN, 2), 12)
 	k.tuneNow.Store(&next)
 }
