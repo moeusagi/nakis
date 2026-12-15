@@ -184,8 +184,7 @@ func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
 		return answer{ips, ttl}, nil
 	}, nil)
 	if err != nil {
-		ips, err := system(ctx, host)
-		return ips, err, time.Now().Add(failTTL)
+		return nil, err, time.Now().Add(failTTL)
 	}
 	return a.ips, nil, time.Now().Add(min(max(a.ttl, minTTL), maxTTL))
 }
