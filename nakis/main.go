@@ -110,26 +110,26 @@ func runClient(args []string) {
 	if *linkText != "" {
 		var node link.Node
 		if node, err = link.ParseLink(*linkText); err != nil {
-			die(logger, "read link", err)
+			die(logger, "リンクを読めなかったよ", err)
 		}
 		cfg = node.Config
 		if *listen != "" {
 			cfg.Listen = config.FixListen(*listen)
 		}
 	} else if cfg, err = config.LoadClient(path); err != nil {
-		die(logger, "load client config", err)
+		die(logger, "クライアント設定を読めなかったよ", err)
 	}
 	applyLevel(level, forced, cfg.LogLevel)
 	k, err := runtime.NewKitten(cfg, logger)
 	if err != nil {
-		die(logger, "init client", err)
+		die(logger, "クライアントの準備に失敗したよ", err)
 	}
 	k.Start()
 	if err := k.ServeSOCKS5(ctx, cfg.Listen); err != nil {
-		logger.Error("客户端踩到小石子停工啦", "err", err)
+		logger.Error("クライアントが小石につまずいて止まったよ", "err", err)
 	}
 	k.Shutdown(5 * time.Second)
-	logger.Info("喵～客户端下班啦，明天见")
+	logger.Info("にゃ～クライアントお仕事終わり、また明日ね")
 }
 
 func runServer(args []string) {
@@ -137,17 +137,17 @@ func runServer(args []string) {
 	defer stop()
 	cfg, err := config.LoadServer(path)
 	if err != nil {
-		die(logger, "load server config", err)
+		die(logger, "サーバー設定を読めなかったよ", err)
 	}
 	applyLevel(level, forced, cfg.LogLevel)
 	l, err := runtime.NewLair(cfg, logger)
 	if err != nil {
-		die(logger, "init server", err)
+		die(logger, "サーバーの準備に失敗したよ", err)
 	}
 	if err := l.ListenAndServe(ctx); err != nil {
-		logger.Error("服务端踩到小石子停工啦", "err", err)
+		logger.Error("サーバーが小石につまずいて止まったよ", "err", err)
 	}
-	logger.Info("喵屋服务端下班啦，辛苦啦")
+	logger.Info("にゃんこ屋サーバーお仕事おわり、お疲れさま")
 }
 
 func runCert(args []string) {

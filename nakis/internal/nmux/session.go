@@ -35,6 +35,8 @@ type Options struct {
 	SilentPing       time.Duration
 	PongTimeout      time.Duration
 	HalfCloseTimeout time.Duration
+	InitialWindow    int
+	MaxWindow        int
 }
 
 type Session struct {
@@ -56,22 +58,24 @@ type Session struct {
 	tail   *Stream
 	wake   chan struct{}
 
-	rtt         atomic.Int64
-	lastRecv    atomic.Int64
-	pinged      atomic.Int64
-	busy        atomic.Bool
-	closing     atomic.Int64
-	closingSeq  atomic.Uint64
-	pingSeq     atomic.Uint64
-	pingMu      sync.Mutex
-	pings       map[uint64]int64
-	agg         *scheduler.Pacer
-	tickMin     time.Duration
-	probeAfter  time.Duration
-	silentPing  time.Duration
-	pongTimeout time.Duration
-	halfClose   time.Duration
-	draining    atomic.Bool
+	rtt           atomic.Int64
+	lastRecv      atomic.Int64
+	pinged        atomic.Int64
+	busy          atomic.Bool
+	closing       atomic.Int64
+	closingSeq    atomic.Uint64
+	pingSeq       atomic.Uint64
+	pingMu        sync.Mutex
+	pings         map[uint64]int64
+	agg           *scheduler.Pacer
+	tickMin       time.Duration
+	probeAfter    time.Duration
+	silentPing    time.Duration
+	pongTimeout   time.Duration
+	halfClose     time.Duration
+	initialWindow int
+	maxWindow     int
+	draining      atomic.Bool
 }
 
 func Client(conn io.ReadWriteCloser) *Session { return newSession(conn, true, false, Options{}) }
@@ -92,18 +96,20 @@ func ClientAccepting(conn io.ReadWriteCloser) *Session {
 
 func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Session {
 	s := &Session{
-		conn:        conn,
-		client:      client,
-		streams:     make(map[uint32]*Stream),
-		nextID:      1,
-		done:        make(chan struct{}),
-		wake:        make(chan struct{}, 1),
-		agg:         pacerFor(o),
-		tickMin:     defaultDur(o.TickMin, tickMin),
-		probeAfter:  defaultDur(o.ProbeAfter, probeAfter),
-		silentPing:  defaultDur(o.SilentPing, silentPing),
-		pongTimeout: defaultDur(o.PongTimeout, pongTimeout),
-		halfClose:   defaultDur(o.HalfCloseTimeout, 2*time.Minute),
+		conn:          conn,
+		client:        client,
+		streams:       make(map[uint32]*Stream),
+		nextID:        1,
+		done:          make(chan struct{}),
+		wake:          make(chan struct{}, 1),
+		agg:           pacerFor(o),
+		tickMin:       defaultDur(o.TickMin, tickMin),
+		probeAfter:    defaultDur(o.ProbeAfter, probeAfter),
+		silentPing:    defaultDur(o.SilentPing, silentPing),
+		pongTimeout:   defaultDur(o.PongTimeout, pongTimeout),
+		halfClose:     defaultDur(o.HalfCloseTimeout, 2*time.Minute),
+		initialWindow: defaultInt(o.InitialWindow, initialWindow),
+		maxWindow:     defaultInt(o.MaxWindow, maxWindow),
 	}
 	if !client {
 		s.nextID = 2
@@ -634,4 +640,11 @@ func (s *Session) Draining() bool { return s.draining.Load() }
 func (s *Session) GoAway() {
 	s.draining.Store(true)
 	s.control(frameGoAway, 0, nil, nil)
+}
+
+func defaultInt(v, d int) int {
+	if v <= 0 {
+		return d
+	}
+	return v
 }

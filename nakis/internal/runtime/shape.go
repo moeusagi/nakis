@@ -3,6 +3,7 @@ package runtime
 import (
 	"time"
 
+	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/nmux"
 	"github.com/n-yarvex/nakis/internal/scheduler"
 )
@@ -25,11 +26,26 @@ const (
 	serverHandshakeTimeout  = 10 * time.Second
 )
 
-func muxOptions(up bool) nmux.Options {
+func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int) nmux.Options {
 	o := scheduler.DefaultOptions()
-	o.Shape = scheduler.DefaultShape(up)
+	if sendPack > 0 {
+		o.Pack = sendPack
+		if o.CeilBatch > sendPack {
+			o.CeilBatch = sendPack
+		}
+	}
+	if sendTail > 0 {
+		o.Tail = sendTail
+	}
+	if len(shapeUp) > 0 {
+		o.Shape = scheduler.ShapeFromPairs(shapeUp)
+	} else {
+		o.Shape = scheduler.DefaultShape(up)
+	}
 	return nmux.Options{
 		Pacer:            o,
+		InitialWindow:    window,
+		MaxWindow:        maxWindow,
 		TickMin:          3 * time.Second,
 		ProbeAfter:       keepaliveDefault,
 		SilentPing:       2 * keepaliveDefault,
@@ -38,5 +54,10 @@ func muxOptions(up bool) nmux.Options {
 	}
 }
 
-func clientMuxOptions() nmux.Options { return muxOptions(true) }
-func serverMuxOptions() nmux.Options { return muxOptions(false) }
+func clientMuxOptions(cfg config.ClientConfig) nmux.Options {
+	return buildMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
+}
+
+func serverMuxOptions(cfg config.ServerConfig) nmux.Options {
+	return buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
+}

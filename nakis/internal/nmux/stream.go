@@ -46,7 +46,7 @@ var errWriteClosed = errors.New("mux: write after CloseWrite")
 func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	return &Stream{
 		sess: s, id: id, kind: kind, addr: addr,
-		window: initialWindow, credit: initialWindow, epoch: time.Now(),
+		window: s.initialWindow, credit: s.initialWindow, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
 	}
 }
@@ -81,7 +81,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 			if st.off == len(st.buf) {
 				st.off = 0
 				st.buf = st.buf[:0]
-				if cap(st.buf) > initialWindow {
+				if cap(st.buf) > st.sess.initialWindow {
 					st.buf = nil
 				}
 			}
@@ -111,7 +111,7 @@ func (st *Stream) consumed(n int) int {
 	st.unacked = 0
 	now := time.Now()
 	rtt := st.sess.rtt.Load()
-	if st.window < maxWindow && int64(now.Sub(st.epoch))*int64(st.window) < int64(inc)*2*rtt {
+	if st.window < st.sess.maxWindow && int64(now.Sub(st.epoch))*int64(st.window) < int64(inc)*2*rtt {
 		inc += st.window
 		st.window *= 2
 	}

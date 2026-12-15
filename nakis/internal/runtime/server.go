@@ -73,11 +73,11 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 		ttlLookup = l.resolver.LookupTTL
 	}
 	l.names = resolver.NewNamesWithTTL(60*time.Second, lookup, ttlLookup)
-	l.muxOpts = serverMuxOptions()
+	l.muxOpts = serverMuxOptions(cfg)
 	for _, addr := range cfg.DNS {
-		logger.Info("找路用的 DNS 小帮手来啦", "server", addr)
+		logger.Info("行き先を調べる DNS のお手伝いさんが来たよ", "server", addr)
 	}
-	logger.Info("喵屋服务端准备好啦", "listen", cfg.Listen, "ech_keys", len(cfg.ECHKeys), "dns", len(cfg.DNS))
+	logger.Info("にゃんこ屋さんのサーバー、準備OKだよ", "listen", cfg.Listen, "ech_keys", len(cfg.ECHKeys), "dns", len(cfg.DNS))
 	return l, nil
 }
 
@@ -108,7 +108,7 @@ func (l *Lair) untrack(c net.Conn) {
 }
 
 func (l *Lair) Serve(ctx context.Context, ln net.Listener) error {
-	l.logger.Info("竖起耳朵在大门口等小隧道喵", "addr", ln.Addr().String())
+	l.logger.Info("玄関で耳を立てて小トンネルを待ってるにゃ", "addr", ln.Addr().String())
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -185,13 +185,13 @@ func (l *Lair) drainAll() {
 	case <-done:
 		return
 	case <-time.After(shutdownTimeoutDefault):
-		l.logger.Warn("还有几条小隧道没送完信，再等一小会儿喵…")
+		l.logger.Warn("まだ配達中の小トンネルがあるから、もうちょっとだけ待つにゃ…")
 	}
 	l.closeConns(false)
 	select {
 	case <-done:
 	case <-time.After(forceWait):
-		l.logger.Error("时间到啦，只能把赖着不走的小隧道请出去")
+		l.logger.Error("時間切れだよ、居座ってる小トンネルには退出してもらうね")
 	}
 }
 
@@ -222,7 +222,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	defer raw.Close()
 	defer func() {
 		if r := recover(); r != nil {
-			l.logger.Error("糟糕，有条连接把服务端吓到了（已经接住啦）", "err", r)
+			l.logger.Error("あわわ、接続がサーバーをびっくりさせた（ちゃんと受け止めたよ）", "err", r)
 		}
 	}()
 	select {
@@ -239,7 +239,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	tuneConn(raw)
 	tc, br, bind, ok := l.welcome(ctx, raw)
 	if !ok {
-		l.logger.Debug("TLS 握手没对上眼神，客户端可能迷路啦", "remote", raw.RemoteAddr().String())
+		l.logger.Debug("TLS の握爪が合わなかった、クライアントが迷子かも", "remote", raw.RemoteAddr().String())
 		return
 	}
 	defer tc.Close()
@@ -250,7 +250,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		return
 	}
 	if !protocol.CheckAuth(l.id, bind, peek) {
-		l.logger.Debug("有个小家伙暗号没对上，轻轻关门啦", "remote", raw.RemoteAddr().String())
+		l.logger.Debug("合言葉が違う子がいたから、そっと戸を閉めたよ", "remote", raw.RemoteAddr().String())
 		_ = tc.Close()
 		return
 	}
@@ -275,7 +275,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		if err != nil {
 			return
 		}
-		if open.Add(1) > int32(serverMaxStreams) {
+		if open.Add(1) > int32(l.cfg.MaxStreams) {
 			_ = st.Abort()
 			open.Add(-1)
 			continue
@@ -286,7 +286,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 				open.Add(-1)
 				mark.busy.Add(-1)
 				if r := recover(); r != nil {
-					l.logger.Error("小数据流出了点乱子（已经抱住了）", "err", r)
+					l.logger.Error("小さなストリームがちょっと暴れたけど（ぎゅっと抱きしめたよ）", "err", r)
 				}
 			}()
 			l.handleStream(ctx, st)
@@ -317,7 +317,7 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 	defer cancel()
 	up, err := l.dialTarget(dctx, host, port)
 	if err != nil {
-		l.logger.Debug("敲门失败，目标没应答喵", "target", target, "err", err)
+		l.logger.Debug("ノックしたけど、行き先が返事をしてくれなかったにゃ", "target", target, "err", err)
 		_, _ = st.Write(protocol.OopsBytes(errnoOf(err), oopsText(err)))
 		_ = st.CloseWrite()
 		return

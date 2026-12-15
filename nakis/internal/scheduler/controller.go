@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"github.com/n-yarvex/nakis/internal/autotune"
 	"sync"
 	"time"
 )
@@ -53,6 +54,7 @@ type controller struct {
 	lull     time.Duration
 	stats    snapshot
 	history  *ring[Sample]
+	auto     *autotune.Machine
 }
 
 func newController(o Options) *controller {
@@ -90,6 +92,7 @@ func newController(o Options) *controller {
 		delay:   300 * time.Microsecond,
 		mode:    ModeMixed,
 		history: newRing[Sample](o.History),
+		auto:    autotune.New(autotune.DefaultBounds()),
 		shape:   o.Shape,
 		pack:    o.Pack,
 		tail:    o.Tail,
@@ -113,6 +116,12 @@ func (c *controller) plan(in Input) Plan {
 		c.rttVar = durationEWMA(c.rttVar, diff, 4)
 	}
 	c.observeQueue(in)
+	dec := c.auto.Observe(autotune.Sample{RTT: in.RTT, QueueBytes: in.Queued, Streams: in.Streams, Now: in.Now})
+	c.batch = clampInt((c.batch+dec.Batch)/2, c.opt.FloorBatch, c.opt.CeilBatch)
+	c.frame = clampInt((c.frame+dec.Frame)/2, c.opt.MinFrame, c.opt.MaxFrame)
+	if dec.Delay > 0 {
+		c.delay = durationEWMA(c.delay, dec.Delay, 4)
+	}
 	c.pickMode(in)
 	c.adjust(in)
 	p := Plan{

@@ -352,7 +352,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		logger: logger,
 		ctx:    ctx,
 		cancel: cancel,
-		pool:   newFurPool(poolHiDefault, maxStreamsDefault),
+		pool:   newFurPool(poolHiDefault, cfg.MaxStreams),
 		want:   poolLoDefault,
 		active: map[*sessionRef]struct{}{},
 		kick:   make(chan struct{}, 1),
@@ -361,7 +361,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	k.tuneMid = tuning{poolHi: poolHiDefault, raceN: 3}
 	k.tuneSlow = tuning{poolHi: poolLoDefault + 8, raceN: 3}
 	k.pool.onAdd = k.babysit
-	k.muxOpts = clientMuxOptions()
+	k.muxOpts = clientMuxOptions(cfg)
 	mid := k.tuneMid
 	k.tuneNow.Store(&mid)
 	k.scout = &scout{
@@ -391,7 +391,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		}
 		k.scout.servers = append(k.scout.servers, hostPort{host, port})
 	}
-	logger.Info("喵～客户端准备好啦", "server", cfg.Server, "ech", cfg.ECHConfig != "", "pinned", len(cfg.TLSPins) > 0)
+	logger.Info("にゃ～クライアントの準備ができたよ", "server", cfg.Server, "ech", cfg.ECHConfig != "", "pinned", len(cfg.TLSPins) > 0)
 	return k, nil
 }
 
@@ -400,7 +400,7 @@ func (k *Kitten) pingHint(err error) {
 		return
 	}
 	if k.pinged.CompareAndSwap(false, true) {
-		k.logger.Warn("服务端没来得及喵一声就挂断啦，可能是 uuid 不对，或者它闹脾气了", "err", err)
+		k.logger.Warn("サーバーがにゃっと返事する前に切れちゃった…uuid か機嫌を確認してね", "err", err)
 		time.AfterFunc(30*time.Second, func() { k.pinged.Store(false) })
 	}
 }
@@ -460,7 +460,7 @@ func (k *Kitten) tick() {
 	now := k.want
 	k.mu.Unlock()
 	if now != prev {
-		k.logger.Debug("小隧道池想要调整数量啦", "want", now, "was", prev)
+		k.logger.Debug("小さなトンネル池の欲しい本数を調整するね", "want", now, "was", prev)
 	}
 	k.pool.sweep(poolMaxAgeDefault, 0)
 	k.retune()
@@ -505,7 +505,7 @@ func (k *Kitten) spawn() {
 	k.mu.Unlock()
 	if err != nil {
 		if k.ctx.Err() == nil {
-			k.logger.Warn("呜…小隧道没搭起来，歇一会儿再试喵", "err", err)
+			k.logger.Warn("うぅ…小トンネルが繋がらなかった、少し休んで再挑戦するにゃ", "err", err)
 		}
 		return
 	}
@@ -514,7 +514,7 @@ func (k *Kitten) spawn() {
 		return
 	}
 	if k.firstUp.CompareAndSwap(false, true) {
-		k.logger.Info("第一条小隧道搭好啦，可以出发喵～")
+		k.logger.Info("最初の小トンネルが開通したよ、出発にゃ～")
 	}
 }
 
@@ -604,12 +604,12 @@ func (k *Kitten) Shutdown(timeout time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(timeout):
-		k.logger.Warn("还有小家伙不肯下班，先轻轻收工啦")
+		k.logger.Warn("まだ帰りたがらない子がいるから、先にそっと終わらせるね")
 		k.abortSessions()
 		select {
 		case <-done:
 		case <-time.After(maxDrain):
-			k.logger.Error("有几个小家伙怎么劝都不肯停，只能先走啦")
+			k.logger.Error("何度言っても止まらない子がいるから、先に行くね")
 		}
 	}
 	k.pool.closeAll()
@@ -621,7 +621,7 @@ func (k *Kitten) ServeSOCKS5(ctx context.Context, listenAddr string) error {
 	if err != nil {
 		return err
 	}
-	k.logger.Info("软乎乎的 SOCKS5 小门开好啦", "addr", ln.Addr().String())
+	k.logger.Info("ふわふわの SOCKS5 小さな門が開いたよ", "addr", ln.Addr().String())
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -668,7 +668,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 	req, err := SocksRequest(app)
 	_ = app.SetDeadline(time.Time{})
 	if err != nil {
-		k.logger.Debug("有个小家伙 SOCKS5 握爪没对上，悄悄送走啦", "remote", app.RemoteAddr().String(), "err", err)
+		k.logger.Debug("SOCKS5 のあいさつが合わなかった子を、そっと見送ったよ", "remote", app.RemoteAddr().String(), "err", err)
 		return
 	}
 	if req.cmd == 3 {
@@ -686,7 +686,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 	st, car, err := k.openStream(ctx, nmux.KindStream, addr)
 	if err != nil {
 		if ctx.Err() == nil {
-			k.logger.Warn("这趟小包裹没送到喵", "target", req.host+":"+strconv.Itoa(int(req.port)), "err", err)
+			k.logger.Warn("この小包、届けられなかったにゃ", "target", req.host+":"+strconv.Itoa(int(req.port)), "err", err)
 		}
 		_, _ = app.Write(replyBad)
 		return
@@ -1101,7 +1101,7 @@ func congestion(name string, logger *slog.Logger) func(string, string, syscall.R
 			serr = err
 		}
 		if serr != nil && logger != nil {
-			logger.Warn("想换成 %s 堵车算法没成功，先用系统默认哒", "wanted", name, "err", serr)
+			logger.Warn("別の渋滞回避アルゴリズムに切り替えたかったけど、システムの標準でいくね", "wanted", name, "err", serr)
 		}
 		return nil
 	}

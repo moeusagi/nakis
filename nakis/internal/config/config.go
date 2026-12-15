@@ -23,36 +23,58 @@ type ECHKey struct {
 }
 
 type ClientConfig struct {
-	Listen    string   `json:"listen"`
-	Server    string   `json:"server"`
-	UUID      string   `json:"uuid"`
-	LogLevel  string   `json:"log_level"`
-	SNI       string   `json:"sni"`
-	TLSPins   []string `json:"tls_pins"`
-	ECHConfig string   `json:"ech_config"`
+	Listen     string   `json:"listen"`
+	Server     string   `json:"server"`
+	UUID       string   `json:"uuid"`
+	LogLevel   string   `json:"log_level"`
+	SNI        string   `json:"sni"`
+	TLSPins    []string `json:"tls_pins"`
+	ECHConfig  string   `json:"ech_config"`
+	MaxStreams int      `json:"max_streams"`
+	Window     int      `json:"window"`
+	MaxWindow  int      `json:"max_window"`
+	SendPack   int      `json:"send_pack"`
+	SendTail   int      `json:"send_tail"`
+	ShapeUp    [][2]int `json:"shape_up"`
 }
 
 type ServerConfig struct {
-	Listen   string   `json:"listen"`
-	UUID     string   `json:"uuid"`
-	DNS      []string `json:"dns"`
-	LogLevel string   `json:"log_level"`
-	TLSCert  string   `json:"tls_cert"`
-	TLSKey   string   `json:"tls_key"`
-	ECHKeys  []ECHKey `json:"ech_keys"`
+	Listen     string   `json:"listen"`
+	UUID       string   `json:"uuid"`
+	DNS        []string `json:"dns"`
+	LogLevel   string   `json:"log_level"`
+	TLSCert    string   `json:"tls_cert"`
+	TLSKey     string   `json:"tls_key"`
+	ECHKeys    []ECHKey `json:"ech_keys"`
+	MaxStreams int      `json:"max_streams"`
+	Window     int      `json:"window"`
+	MaxWindow  int      `json:"max_window"`
+	SendPack   int      `json:"send_pack"`
+	SendTail   int      `json:"send_tail"`
+	ShapeUp    [][2]int `json:"shape_up"`
 }
 
 func DefaultClient() ClientConfig {
 	return ClientConfig{
-		Listen:   "127.0.0.1:1080",
-		LogLevel: "info",
+		MaxStreams: 128,
+		Window:     1 << 20,
+		MaxWindow:  32 << 20,
+		SendPack:   20 << 10,
+		SendTail:   512,
+		Listen:     "127.0.0.1:1080",
+		LogLevel:   "info",
 	}
 }
 
 func DefaultServer() ServerConfig {
 	return ServerConfig{
-		Listen:   "0.0.0.0:8443",
-		LogLevel: "info",
+		MaxStreams: 1024,
+		Window:     1 << 20,
+		MaxWindow:  32 << 20,
+		SendPack:   32 << 10,
+		SendTail:   512,
+		Listen:     "0.0.0.0:8443",
+		LogLevel:   "info",
 	}
 }
 
@@ -190,6 +212,14 @@ func (c *ClientConfig) Tidy() error {
 	if c.ECHConfig != "" && c.SNI == "" {
 		return errors.New("ech needs \"sni\"")
 	}
+	c.MaxStreams = clampInt(c.MaxStreams, 1, 8192)
+	c.Window = clampInt(c.Window, 16<<10, 256<<20)
+	c.MaxWindow = clampInt(c.MaxWindow, c.Window, 256<<20)
+	c.SendPack = clampInt(c.SendPack, 1024, 65535)
+	c.SendTail = clampInt(c.SendTail, 0, c.SendPack-1)
+	if err := checkShape(c.ShapeUp); err != nil {
+		return err
+	}
 	_, err = ParseLevel(c.LogLevel)
 	return err
 }
@@ -203,6 +233,14 @@ func (s *ServerConfig) Tidy() error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if _, err := ParseLevel(s.LogLevel); err != nil {
+		return err
+	}
+	s.MaxStreams = clampInt(s.MaxStreams, 1, 8192)
+	s.Window = clampInt(s.Window, 16<<10, 256<<20)
+	s.MaxWindow = clampInt(s.MaxWindow, s.Window, 256<<20)
+	s.SendPack = clampInt(s.SendPack, 1024, 65535)
+	s.SendTail = clampInt(s.SendTail, 0, s.SendPack-1)
+	if err := checkShape(s.ShapeUp); err != nil {
 		return err
 	}
 	if s.TLSCert == "" || s.TLSKey == "" {
@@ -225,3 +263,25 @@ func ParseLevel(name string) (slog.Level, error) {
 func NormServers(list string) (string, error) { return normServers(list) }
 func NormHost(h string) (string, error)       { return normHost(h) }
 func NormServer(s string) (string, error)     { return normServer(s) }
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func checkShape(plan [][2]int) error {
+	if len(plan) > 8 {
+		return errors.New("shape_up supports at most 8 ranges")
+	}
+	for _, r := range plan {
+		if r[0] < 1 || r[1] < r[0] || r[1] > 16382 {
+			return errors.New("shape_up range invalid")
+		}
+	}
+	return nil
+}
