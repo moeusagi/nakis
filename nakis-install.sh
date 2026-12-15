@@ -124,19 +124,19 @@ validate() {
 
 # ---------------------------------------------------------------- 设置 ----
 
-KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DNS ALLOW_PRIVATE UDP LOG_LEVEL)
+KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DNS LOG_LEVEL)
 
 set_defaults() {
   HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; UUID=; NODE_NAME=nakis
   TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
-  DNS=; ALLOW_PRIVATE=false; UDP=true; LOG_LEVEL=info
+  DNS=; LOG_LEVEL=info
 }
 
 kind_of() {
   case "$1" in
     HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; UUID) echo uuid ;;
     NODE_NAME) echo name ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
-    ECH) echo bit ;; DNS) echo dns ;; ALLOW_PRIVATE|UDP) echo bool ;;
+    ECH) echo bit ;; DNS) echo dns ;;
     LOG_LEVEL) echo level ;;
   esac
 }
@@ -485,8 +485,6 @@ render_server_json() {
     echo "  \"listen\": \"$listen\","
     echo "  \"uuid\": \"$UUID\","
     echo "  \"dns\": [$dns],"
-    echo "  \"udp\": $UDP,"
-    echo "  \"allow_private\": $ALLOW_PRIVATE,"
     echo "  \"log_level\": \"$LOG_LEVEL\","
     echo "  \"tls_cert\": \"$CONF/cert.pem\","
     echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
@@ -1053,9 +1051,7 @@ wizard() {
   echo "${C_B}—— 高级参数 ——${C_0}"
   prompt BIND "监听地址（0.0.0.0 = 所有 IPv4；:: = 所有地址）" "" adv
   prompt DNS "解析目标域名用的 DNS 服务器（逗号分隔，留空 = 系统默认）" opt adv
-  prompt ALLOW_PRIVATE "是否允许访问内网 / 本机地址（true 有风险：别人可借你的服务器探测内网）" "" adv
   prompt LOG_LEVEL "日志级别（debug / info / warn / error）" "" adv
-  prompt UDP "是否承载 UDP（语音通话 / QUIC / 游戏等，走 UoT；false = 只跑 TCP）" "" adv
 }
 
 main "$@"

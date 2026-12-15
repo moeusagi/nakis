@@ -126,10 +126,10 @@ func runClient(args []string) {
 	}
 	k.Start()
 	if err := k.ServeSOCKS5(ctx, cfg.Listen); err != nil {
-		logger.Error("client stopped because of an error", "err", err)
+		logger.Error("客户端踩到小石子停工啦", "err", err)
 	}
 	k.Shutdown(5 * time.Second)
-	logger.Info("client stopped, bye")
+	logger.Info("喵～客户端下班啦，明天见")
 }
 
 func runServer(args []string) {
@@ -145,9 +145,9 @@ func runServer(args []string) {
 		die(logger, "init server", err)
 	}
 	if err := l.ListenAndServe(ctx); err != nil {
-		logger.Error("server stopped because of an error", "err", err)
+		logger.Error("服务端踩到小石子停工啦", "err", err)
 	}
-	logger.Info("server stopped, bye")
+	logger.Info("喵屋服务端下班啦，辛苦啦")
 }
 
 func runCert(args []string) {

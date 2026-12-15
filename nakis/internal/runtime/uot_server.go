@@ -24,10 +24,6 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 		return
 	}
 	defer l.uotMem.Add(-uotStreamCost)
-	if !l.cfg.UDP {
-		_ = st.Abort()
-		return
-	}
 	pc, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		_ = st.Abort()
@@ -111,7 +107,7 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 		if !ok {
 			continue
 		}
-		if !l.cfg.AllowPrivate && blockedAddr(ip) {
+		if blockedAddr(ip) {
 			continue
 		}
 		note(netip.AddrPortFrom(ip, port))

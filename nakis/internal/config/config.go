@@ -33,15 +33,13 @@ type ClientConfig struct {
 }
 
 type ServerConfig struct {
-	Listen       string   `json:"listen"`
-	UUID         string   `json:"uuid"`
-	DNS          []string `json:"dns"`
-	UDP          bool     `json:"udp"`
-	AllowPrivate bool     `json:"allow_private"`
-	LogLevel     string   `json:"log_level"`
-	TLSCert      string   `json:"tls_cert"`
-	TLSKey       string   `json:"tls_key"`
-	ECHKeys      []ECHKey `json:"ech_keys"`
+	Listen   string   `json:"listen"`
+	UUID     string   `json:"uuid"`
+	DNS      []string `json:"dns"`
+	LogLevel string   `json:"log_level"`
+	TLSCert  string   `json:"tls_cert"`
+	TLSKey   string   `json:"tls_key"`
+	ECHKeys  []ECHKey `json:"ech_keys"`
 }
 
 func DefaultClient() ClientConfig {
@@ -54,7 +52,6 @@ func DefaultClient() ClientConfig {
 func DefaultServer() ServerConfig {
 	return ServerConfig{
 		Listen:   "0.0.0.0:8443",
-		UDP:      true,
 		LogLevel: "info",
 	}
 }
