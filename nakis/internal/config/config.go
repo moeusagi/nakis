@@ -57,6 +57,13 @@ type ClientConfig struct {
 	Keepalive        Span     `json:"keepalive"`
 	LogLevel         string   `json:"log_level"`
 	Congestion       string   `json:"congestion"`
+	SendPack         int      `json:"send_pack"`
+	SendTail         int      `json:"send_tail"`
+	SendQuiet        int      `json:"send_quiet"`
+	MergePack        int      `json:"merge_pack"`
+	MaxQueue         int      `json:"max_queue"`
+	ShapeUp          [][2]int `json:"shape_up"`
+	ShapeWait        Span     `json:"shape_wait"`
 	HalfCloseTimeout Span     `json:"half_close_timeout"`
 	TLS              bool     `json:"tls"`
 	AllowInsecure    bool     `json:"allow_insecure"`
@@ -79,6 +86,13 @@ type ServerConfig struct {
 	UDP              bool     `json:"udp"`
 	UDPIdleTimeout   Span     `json:"udp_idle_timeout"`
 	Congestion       string   `json:"congestion"`
+	SendPack         int      `json:"send_pack"`
+	SendTail         int      `json:"send_tail"`
+	SendQuiet        int      `json:"send_quiet"`
+	MergePack        int      `json:"merge_pack"`
+	MaxQueue         int      `json:"max_queue"`
+	ShapeUp          [][2]int `json:"shape_up"`
+	ShapeWait        Span     `json:"shape_wait"`
 	MaxConns         int      `json:"max_conns"`
 	MaxStreams       int      `json:"max_streams"`
 	AllowPrivate     bool     `json:"allow_private"`
@@ -102,6 +116,12 @@ func DefaultClient() ClientConfig {
 		PoolMaxAge:       Span(45 * time.Second),
 		MaxStreams:       128,
 		Keepalive:        Span(15 * time.Second),
+		SendPack:         20 << 10,
+		SendTail:         512,
+		SendQuiet:        4,
+		MergePack:        20 << 10,
+		MaxQueue:         4 << 20,
+		ShapeWait:        Span(20 * time.Millisecond),
 		LogLevel:         "info",
 		HalfCloseTimeout: Span(120 * time.Second),
 		TLS:              true,
@@ -119,6 +139,12 @@ func DefaultServer() ServerConfig {
 		UDP:              true,
 		UDPIdleTimeout:   Span(300 * time.Second),
 		Keepalive:        Span(15 * time.Second),
+		SendPack:         32 << 10,
+		SendTail:         512,
+		SendQuiet:        4,
+		MergePack:        20 << 10,
+		MaxQueue:         4 << 20,
+		ShapeWait:        Span(20 * time.Millisecond),
 		LogLevel:         "info",
 		MaxConns:         4096,
 		MaxStreams:       1024,
@@ -281,6 +307,12 @@ func (c *ClientConfig) Tidy() error {
 	c.PoolLo = clamp(c.PoolLo, 1, 1024)
 	c.PoolHi = clamp(c.PoolHi, c.PoolLo+1, 4096)
 	c.MaxStreams = clamp(c.MaxStreams, 1, 4096)
+	c.SendPack = clamp(c.SendPack, 1024, 65535)
+	c.SendTail = clamp(c.SendTail, 0, c.SendPack-1)
+	c.SendQuiet = clamp(c.SendQuiet, 0, 64)
+	c.MergePack = clamp(c.MergePack, 1024, 65535)
+	c.MaxQueue = clamp(c.MaxQueue, 64<<10, 256<<20)
+	positive(&c.ShapeWait, 20*time.Millisecond)
 	positive(&c.DialTimeout, 8*time.Second)
 	positive(&c.HandshakeTimeout, 10*time.Second)
 	positive(&c.PoolMaxAge, 15*time.Second)
@@ -307,6 +339,12 @@ func (s *ServerConfig) Tidy() error {
 		return errors.New("plaintext mode is gone; tls must stay enabled")
 	}
 	s.MaxStreams = clamp(s.MaxStreams, 1, 8192)
+	s.SendPack = clamp(s.SendPack, 1024, 65535)
+	s.SendTail = clamp(s.SendTail, 0, s.SendPack-1)
+	s.SendQuiet = clamp(s.SendQuiet, 0, 64)
+	s.MergePack = clamp(s.MergePack, 1024, 65535)
+	s.MaxQueue = clamp(s.MaxQueue, 64<<10, 256<<20)
+	positive(&s.ShapeWait, 20*time.Millisecond)
 	s.MaxConns = clamp(s.MaxConns, 1, 1<<20)
 	positive(&s.DialTimeout, 5*time.Second)
 	positive(&s.HandshakeTimeout, 10*time.Second)

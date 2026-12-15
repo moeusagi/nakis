@@ -46,6 +46,12 @@ type controller struct {
 	burstPct float64
 	lastGap  time.Duration
 	lastFull bool
+	shape    []Range
+	shapeAt  int
+	pack     int
+	tail     int
+	quiet    int
+	lull     time.Duration
 	stats    snapshot
 	history  *ring[Sample]
 }
@@ -85,6 +91,11 @@ func newController(o Options) *controller {
 		delay:   300 * time.Microsecond,
 		mode:    ModeMixed,
 		history: newRing[Sample](o.History),
+		shape:   o.Shape,
+		pack:    o.Pack,
+		tail:    o.Tail,
+		quiet:   o.Quiet,
+		lull:    o.Lull,
 	}
 }
 
@@ -124,6 +135,15 @@ func (c *controller) plan(in Input) Plan {
 		return p
 	}
 	p.Delay = c.delayFor(in)
+	if in.Gap >= c.lull && c.lull > 0 {
+		p.Delay = 0
+	}
+	if c.pack > 0 && p.Batch > c.pack {
+		p.Batch = c.pack
+	}
+	if c.tail > 0 && in.Queued < p.Batch+c.tail {
+		p.Batch = max(in.Queued, 2048)
+	}
 	if in.Queued < p.Batch {
 		p.Batch = clampInt(in.Queued, 2048, p.Batch)
 	}

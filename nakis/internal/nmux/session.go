@@ -37,6 +37,11 @@ const (
 // from the streams that have data and credit, one frame per stream in
 // turn. So a bulk stream delays others by at most one batch, and the read
 // loop never blocks on a write.
+type Options struct {
+	Pacer    scheduler.Options
+	RawPacer bool
+}
+
 type Session struct {
 	conn   io.ReadWriteCloser
 	client bool
@@ -64,14 +69,26 @@ type Session struct {
 	agg      *scheduler.Pacer
 }
 
-func Client(conn io.ReadWriteCloser) *Session { return newSession(conn, true, false) }
-func Server(conn io.ReadWriteCloser) *Session { return newSession(conn, false, true) }
+func Client(conn io.ReadWriteCloser) *Session { return newSession(conn, true, false, Options{}) }
+func ClientWith(conn io.ReadWriteCloser, o Options) *Session {
+	return newSession(conn, true, false, o)
+}
+func ServerWith(conn io.ReadWriteCloser, o Options) *Session {
+	return newSession(conn, false, true, o)
+}
+func ClientAcceptingWith(conn io.ReadWriteCloser, o Options) *Session {
+	return newSession(conn, true, true, o)
+}
+
+func Server(conn io.ReadWriteCloser) *Session { return newSession(conn, false, true, Options{}) }
+func ClientAccepting(conn io.ReadWriteCloser) *Session {
+	return newSession(conn, true, true, Options{})
+}
 
 // ClientAccepting returns a client session that also accepts the streams
 // the server opens.
-func ClientAccepting(conn io.ReadWriteCloser) *Session { return newSession(conn, true, true) }
 
-func newSession(conn io.ReadWriteCloser, client, accept bool) *Session {
+func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Session {
 	s := &Session{
 		conn:    conn,
 		client:  client,
@@ -79,7 +96,7 @@ func newSession(conn io.ReadWriteCloser, client, accept bool) *Session {
 		nextID:  1,
 		done:    make(chan struct{}),
 		wake:    make(chan struct{}, 1),
-		agg:     scheduler.New(),
+		agg:     pacerFor(o),
 	}
 	if !client {
 		s.nextID = 2
@@ -322,15 +339,28 @@ func (s *Session) writeLoop() {
 				break
 			}
 			buf = s.batch(buf[:0], plan.Batch, plan.Frame)
+			t0 := time.Now()
+			chunks := s.agg.Chunks(len(buf))
+			off := 0
+			for _, n := range chunks {
+				if n > len(buf)-off {
+					n = len(buf) - off
+				}
+				if n <= 0 {
+					continue
+				}
+				if _, err := s.conn.Write(buf[off : off+n]); err != nil {
+					if off > 0 {
+						s.agg.Flush(off, time.Since(t0), queued)
+					}
+					s.fail(err)
+					return
+				}
+				off += n
+			}
+			s.agg.Flush(len(buf), time.Since(t0), queued)
 			if len(buf) == 0 {
 				break
-			}
-			t0 := time.Now()
-			_, err := s.conn.Write(buf)
-			s.agg.Flush(len(buf), time.Since(t0), queued)
-			if err != nil {
-				s.fail(err)
-				return
 			}
 		}
 		if cap(buf) > 4<<16 {
@@ -566,4 +596,14 @@ func (s *Session) Info() Info {
 	n := len(s.streams)
 	s.mu.Unlock()
 	return Info{Streams: n, RTT: s.RTT(), Idle: s.Idle(), Pacer: s.agg.Stat()}
+}
+
+func pacerFor(o Options) *scheduler.Pacer {
+	if o.RawPacer {
+		return scheduler.NewWith(o.Pacer)
+	}
+	if o.Pacer.FloorBatch == 0 && o.Pacer.CeilBatch == 0 {
+		return scheduler.New()
+	}
+	return scheduler.NewWith(o.Pacer)
 }

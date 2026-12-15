@@ -38,6 +38,12 @@ type Options struct {
 	MaxDelay   time.Duration
 	History    int
 	Hold       int
+	Pack       int
+	Tail       int
+	Quiet      int
+	Lull       time.Duration
+	Shape      []Range
+	ShapeWait  time.Duration
 }
 
 func DefaultOptions() Options {
@@ -51,6 +57,10 @@ func DefaultOptions() Options {
 		MaxDelay:   2 * time.Millisecond,
 		History:    32,
 		Hold:       4,
+		Pack:       20 << 10,
+		Tail:       512,
+		Quiet:      4,
+		Lull:       36 * time.Microsecond,
 	}
 }
 
@@ -69,6 +79,7 @@ type Input struct {
 	Streams  int
 	Datagram int
 	RTT      time.Duration
+	Gap      time.Duration
 	Now      time.Time
 }
 

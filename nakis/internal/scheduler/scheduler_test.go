@@ -119,3 +119,20 @@ func BenchmarkPlan(b *testing.B) {
 		}
 	}
 }
+
+func TestChunksDoNotPad(t *testing.T) {
+	p := NewWith(Options{FloorBatch: 8 << 10, CeilBatch: 64 << 10, StartBatch: 32 << 10, MinFrame: 2 << 10, MaxFrame: 16 << 10, MinDelay: 100 * time.Microsecond, MaxDelay: time.Millisecond, History: 8, Hold: 2, Shape: []Range{{Min: 100, Max: 200}, {Min: 300, Max: 400}, {Min: 9, Max: 9}}})
+	for _, n := range []int{0, 1, 50, 100, 500, 5000} {
+		ch := p.Chunks(n)
+		sum := 0
+		for _, c := range ch {
+			if c <= 0 {
+				t.Fatalf("bad chunk %v", ch)
+			}
+			sum += c
+		}
+		if sum != n {
+			t.Fatalf("chunks padded or dropped: n=%d sum=%d ch=%v", n, sum, ch)
+		}
+	}
+}

@@ -32,6 +32,9 @@ func abortStream(c net.Conn) {
 	if a, ok := c.(aborter); ok {
 		_ = a.Abort()
 	} else {
+		if l, ok := c.(interface{ SetLinger(int) error }); ok {
+			_ = l.SetLinger(0)
+		}
 		_ = c.Close()
 	}
 }
@@ -60,6 +63,9 @@ func Relay(local, remote net.Conn) {
 	if _, err := io.Copy(local, remote); err != nil && !errors.Is(err, net.ErrClosed) {
 		finish(err)
 	} else {
+		if l, ok := c.(interface{ SetLinger(int) error }); ok {
+			_ = l.SetLinger(0)
+		}
 		closeWrite(local)
 	}
 	<-done

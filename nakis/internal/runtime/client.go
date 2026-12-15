@@ -245,12 +245,13 @@ func (s *sessionRef) abort() {
 }
 
 type Kitten struct {
-	cfg    config.ClientConfig
-	id     []byte
-	tlsCfg *tls.Config
-	scout  *scout
-	pool   *furPool
-	logger *slog.Logger
+	cfg     config.ClientConfig
+	id      []byte
+	tlsCfg  *tls.Config
+	scout   *scout
+	muxOpts nmux.Options
+	pool    *furPool
+	logger  *slog.Logger
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -315,6 +316,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	k.tuneMid = tuning{poolHi: cfg.PoolHi, raceN: cfg.RaceCount}
 	k.tuneSlow = tuning{poolHi: min(cfg.PoolLo+8, cfg.PoolHi), raceN: 3}
 	k.pool.onAdd = k.babysit
+	k.muxOpts = clientMuxOptions(cfg)
 	mid := k.tuneMid
 	k.tuneNow.Store(&mid)
 	k.scout = &scout{
@@ -325,6 +327,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		dns:       resolver.NewNames(dnsTTL, nil),
 		spare:     func(c *carrier) { k.pool.add(c) },
 		book:      map[string]*scoreCard{},
+		mux:       k.muxOpts,
 	}
 	k.scout.dialer = net.Dialer{
 		Timeout:   cfg.DialTimeout.D(),
@@ -813,6 +816,7 @@ type scout struct {
 
 	bookMu sync.Mutex
 	book   map[string]*scoreCard
+	mux    nmux.Options
 	rtt    int64
 }
 
@@ -922,7 +926,7 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 	if err != nil {
 		return nil, err
 	}
-	sess := nmux.Client(tc)
+	sess := nmux.ClientWith(tc, s.mux)
 	return &carrier{sess: sess, opened: time.Now()}, nil
 }
 

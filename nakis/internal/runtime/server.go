@@ -43,6 +43,7 @@ type Lair struct {
 	logger   *slog.Logger
 	resolver *resolver.DNSPool
 	tlsCfg   *tls.Config
+	muxOpts  nmux.Options
 
 	mu      sync.Mutex
 	conns   map[net.Conn]*connMark
@@ -69,6 +70,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 		lookup = l.resolver.LookupIPAddr
 	}
 	l.names = resolver.NewNames(60*time.Second, lookup)
+	l.muxOpts = serverMuxOptions(cfg)
 	for _, addr := range cfg.DNS {
 		logger.Info("looking up targets through " + addr)
 	}
@@ -220,7 +222,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		return
 	}
 	defer tc.Close()
-	_ = tc.SetReadDeadline(time.Now().Add(l.cfg.HandshakeTimeout.D()))
+	_ = tc.SetReadDeadline(time.Now().Add(min(l.cfg.HandshakeTimeout.D(), 3*time.Second)))
 	peek, err := br.Peek(protocol.AuthSize)
 	if err != nil {
 		_ = tc.Close()
@@ -233,7 +235,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	_, _ = br.Discard(protocol.AuthSize)
 	_ = tc.SetReadDeadline(time.Time{})
 	ac := &authConn{Conn: tc, r: br}
-	sess := nmux.Server(ac)
+	sess := nmux.ServerWith(ac, l.muxOpts)
 	defer sess.Close()
 	var open atomic.Int32
 	for {
