@@ -795,10 +795,13 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 		buf := make([]byte, 0x10000)
 		for {
 			timeout := time.Duration(idleTimeout.Load())
+			if timeout <= 0 {
+				timeout = udpTimeout
+			}
 			_ = st.SetReadDeadline(time.Unix(0, active.Load()).Add(timeout))
 			host, port, data, err := protocol.ReadUDPRecord(br, buf)
 			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, active.Load())) < time.Duration(idleTimeout.Load()) {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, active.Load())) < timeout {
 					continue
 				}
 				return
