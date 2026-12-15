@@ -96,7 +96,6 @@ type ServerConfig struct {
 	MaxConns         int      `json:"max_conns"`
 	MaxStreams       int      `json:"max_streams"`
 	AllowPrivate     bool     `json:"allow_private"`
-	Fallback         string   `json:"fallback"`
 	Keepalive        Span     `json:"keepalive"`
 	LogLevel         string   `json:"log_level"`
 	TLS              bool     `json:"tls"`

@@ -2,6 +2,8 @@ NAME      ?= nakis
 SRC_DIR   ?= nakis
 BIN_DIR   ?= bin
 GO        ?= go
+CGO_ENABLED ?= 0
+GOFLAGS   ?= -buildvcs=false
 LDFLAGS   ?= -s -w -X main.version=$(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 PREFIX    ?= /usr/local
 DESTDIR   ?=
@@ -10,7 +12,7 @@ ROOT_DIR  := $(abspath .)
 
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 
-.PHONY: all build release clean install
+.PHONY: all build release clean install vet
 
 all: build
 
@@ -18,9 +20,13 @@ build:
 	@mkdir -p "$(ROOT_DIR)/$(BIN_DIR)"
 	$(GO) build -C "$(SRC_DIR)" \
 		-trimpath \
+		-buildvcs=false \
 		-ldflags "$(LDFLAGS)" \
 		-o "$(ROOT_DIR)/$(BIN_DIR)/$(NAME)" \
 		.
+
+vet:
+	$(GO) vet -C "$(SRC_DIR)" ./...
 
 release:
 	@mkdir -p "$(ROOT_DIR)/$(BIN_DIR)"
@@ -33,8 +39,9 @@ release:
 			out="$${out}.exe"; \
 		fi; \
 		echo "Building $${out}"; \
-		GOOS=$${os} GOARCH=$${arch} $(GO) build -C "$(SRC_DIR)" \
+		CGO_ENABLED=$(CGO_ENABLED) GOOS=$${os} GOARCH=$${arch} $(GO) build -C "$(SRC_DIR)" \
 			-trimpath \
+			-buildvcs=false \
 			-ldflags "$(LDFLAGS)" \
 			-o "$${out}" \
 			.; \

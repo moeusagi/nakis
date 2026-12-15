@@ -2,13 +2,11 @@ package runtime
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -227,6 +225,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 			l.logger.Error("handleConn panic", "err", r)
 		}
 	}()
+	tuneConn(raw)
 	tc, br, bind, ok := l.welcome(ctx, raw)
 	if !ok {
 		return
@@ -239,7 +238,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		return
 	}
 	if !protocol.Check(l.id, bind, peek) {
-		l.fallback(tc, br)
+		_ = tc.Close()
 		return
 	}
 	_, _ = br.Discard(protocol.AuthSize)
@@ -274,33 +273,6 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 			l.handleStream(ctx, st)
 		}(st)
 	}
-}
-
-func (l *Lair) fallback(tc net.Conn, br *bufio.Reader) {
-	_ = tc.SetReadDeadline(time.Time{})
-	if l.cfg.Fallback != "" {
-		c, err := net.DialTimeout("tcp", l.cfg.Fallback, 5*time.Second)
-		if err == nil {
-			defer c.Close()
-			defer tc.Close()
-			done := make(chan struct{})
-			go func() {
-				_, _ = io.Copy(c, br)
-				closeWrite(c)
-				close(done)
-			}()
-			_, _ = io.Copy(tc, c)
-			<-done
-			return
-		}
-	}
-	peek, _ := br.Peek(br.Buffered())
-	low := bytes.ToLower(peek)
-	if bytes.HasPrefix(low, []byte("get ")) || bytes.HasPrefix(low, []byte("head ")) || bytes.HasPrefix(low, []byte("post ")) {
-		_, _ = tc.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-	}
-	_ = tc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	_ = tc.Close()
 }
 
 func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {

@@ -671,7 +671,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 	k.mu.Lock()
 	k.used++
 	k.mu.Unlock()
-	st, _, err := k.openStream(ctx, nmux.KindStream, addr)
+	st, car, err := k.openStream(ctx, nmux.KindStream, addr)
 	if err != nil {
 		if ctx.Err() == nil {
 			k.logger.Warn("couldn't reach "+req.host+":"+strconv.Itoa(int(req.port))+" through the tunnel", "err", err)
@@ -679,7 +679,8 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 		_, _ = app.Write(replyBad)
 		return
 	}
-	if !ref.bind(st) {
+	rstream := newReplayConn(k, ctx, addr, st, car)
+	if !ref.bind(rstream) {
 		_ = st.Abort()
 		return
 	}
@@ -687,7 +688,6 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 		abortStream(st)
 		return
 	}
-	rstream := &replyStream{Conn: st, cli: k}
 	Relay(app, rstream)
 }
 
@@ -985,6 +985,9 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 func (s *scout) dialTo(ctx context.Context, addr string) (*carrier, error) {
 	start := time.Now()
 	raw, err := s.dialer.DialContext(ctx, "tcp", addr)
+	if err == nil {
+		tuneConn(raw)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			s.grade(addr, 0, false)
