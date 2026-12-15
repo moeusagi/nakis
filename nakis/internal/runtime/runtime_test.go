@@ -348,3 +348,18 @@ func TestSocksUDP(t *testing.T) {
 		t.Fatalf("udp reply %q", buf[:n])
 	}
 }
+
+func TestUdpIdleAndTuning(t *testing.T) {
+	if udpIdle(0, 53) != 10*time.Second {
+		t.Fatal("dns udp idle")
+	}
+	if udpIdle(30*time.Second, 53) != 30*time.Second {
+		t.Fatal("udp idle shrank")
+	}
+	if udpIdle(0, 9876) != udpTimeout {
+		t.Fatal("default udp idle")
+	}
+	if approach(10, 20) != 13 || approach(2, 2) != 2 {
+		t.Fatal("approach")
+	}
+}

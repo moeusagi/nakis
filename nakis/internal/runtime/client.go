@@ -37,6 +37,23 @@ const (
 
 var errSkipped = errors.New("dial skipped")
 
+var udpTimeouts = map[int]time.Duration{
+	53: 10 * time.Second, 123: 10 * time.Second, 3478: 10 * time.Second, 443: 30 * time.Second,
+}
+
+func udpIdle(cur time.Duration, port int) time.Duration {
+	if t, ok := udpTimeouts[port]; ok {
+		if t > cur {
+			return t
+		}
+		return cur
+	}
+	if cur == 0 {
+		return udpTimeout
+	}
+	return udpTimeout
+}
+
 type tuning struct {
 	poolHi int
 	raceN  int
@@ -56,6 +73,7 @@ type furPool struct {
 	mu          sync.Mutex
 	all         []*carrier
 	closed      bool
+	onAdd       func(*carrier)
 	seq         atomic.Uint64
 }
 
@@ -75,13 +93,18 @@ func (p *furPool) add(c *carrier) {
 		return
 	}
 	p.all = append(p.all, c)
+	onAdd := p.onAdd
 	p.mu.Unlock()
+	if onAdd != nil {
+		go onAdd(c)
+	}
 }
 
 func (p *furPool) pick() *carrier {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var best *carrier
+	var bestWait time.Duration
 	for _, c := range p.all {
 		if !c.alive() {
 			continue
@@ -90,8 +113,13 @@ func (p *furPool) pick() *carrier {
 		if n >= p.maxStreams {
 			continue
 		}
-		if best == nil || n < best.sess.NumStreams() || (n == best.sess.NumStreams() && c.seq > best.seq) {
-			best = c
+		rtt := c.sess.RTT()
+		if rtt <= 0 {
+			rtt = 100 * time.Millisecond
+		}
+		wait := rtt + time.Duration(n)*rtt/4
+		if best == nil || wait < bestWait || (wait == bestWait && c.seq > best.seq) {
+			best, bestWait = c, wait
 		}
 	}
 	return best
@@ -230,17 +258,21 @@ type Kitten struct {
 	kick   chan struct{}
 	work   sync.WaitGroup
 
-	mu      sync.Mutex
-	want    int
-	used    int
-	miss    int
-	calm    int
-	fails   int
-	flying  int
-	hold    time.Time
-	hits    uint64
-	misses  uint64
-	tuneNow atomic.Pointer[tuning]
+	mu       sync.Mutex
+	want     int
+	used     int
+	miss     int
+	calm     int
+	fails    int
+	flying   int
+	hold     time.Time
+	hits     uint64
+	misses   uint64
+	tuneNow  atomic.Pointer[tuning]
+	tuneFast tuning
+	tuneMid  tuning
+	tuneSlow tuning
+	tuneLap  int
 
 	smu     sync.Mutex
 	active  map[*sessionRef]struct{}
@@ -279,7 +311,11 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		active: map[*sessionRef]struct{}{},
 		kick:   make(chan struct{}, 1),
 	}
-	mid := tuning{poolHi: cfg.PoolHi, raceN: cfg.RaceCount}
+	k.tuneFast = tuning{poolHi: cfg.PoolHi, raceN: 10}
+	k.tuneMid = tuning{poolHi: cfg.PoolHi, raceN: cfg.RaceCount}
+	k.tuneSlow = tuning{poolHi: min(cfg.PoolLo+8, cfg.PoolHi), raceN: 3}
+	k.pool.onAdd = k.babysit
+	mid := k.tuneMid
 	k.tuneNow.Store(&mid)
 	k.scout = &scout{
 		id:        id,
@@ -375,6 +411,7 @@ func (k *Kitten) tick() {
 		k.logger.Debug("carrier want adjusted", "want", now, "was", prev)
 	}
 	k.pool.sweep(k.cfg.PoolMaxAge.D(), 0)
+	k.retune()
 }
 
 func (k *Kitten) topUp() {
@@ -640,6 +677,8 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 		return
 	}
 	var peer atomic.Pointer[net.UDPAddr]
+	var idleTimeout atomic.Int64
+	idleTimeout.Store(int64(udpTimeout))
 	var wantPort uint16
 	if ip, err := netip.ParseAddr(req.host); err == nil && !ip.IsUnspecified() {
 		wantPort = req.port
@@ -675,6 +714,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 			if err != nil {
 				continue
 			}
+			idleTimeout.Store(int64(udpIdle(time.Duration(idleTimeout.Load()), int(port))))
 			if err := st.WriteDatagram(d); err != nil {
 				return
 			}
@@ -684,7 +724,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	go func() {
 		defer close(downDone)
 		for {
-			_ = st.SetReadDeadline(time.Now().Add(udpTimeout))
+			_ = st.SetReadDeadline(time.Now().Add(time.Duration(idleTimeout.Load())))
 			p, err := st.ReadDatagram()
 			if err != nil {
 				k.pingHint(err)
@@ -1012,3 +1052,83 @@ func congestion(name string, logger *slog.Logger) func(string, string, syscall.R
 }
 
 var _ = math.MaxInt
+
+func approach(cur, target int) int {
+	step := (target - cur) / 3
+	if step == 0 {
+		switch {
+		case target > cur:
+			step = 1
+		case target < cur:
+			step = -1
+		}
+	}
+	return cur + step
+}
+
+func (k *Kitten) pickTuning(fails, total int, hitRate float64, rtt int64) tuning {
+	switch {
+	case fails >= 3:
+		return k.tuneFast
+	case total < 8:
+		return k.tuneMid
+	case hitRate < 0.5:
+		return k.tuneFast
+	case fails == 0 && hitRate > 0.9 && rtt > 0 && rtt < int64(300*time.Millisecond):
+		return k.tuneSlow
+	default:
+		return k.tuneMid
+	}
+}
+
+func (k *Kitten) retune() {
+	k.mu.Lock()
+	k.tuneLap++
+	if k.tuneLap < 3 {
+		k.mu.Unlock()
+		return
+	}
+	k.tuneLap = 0
+	fails := k.fails
+	hits, misses := k.hits, k.misses
+	k.mu.Unlock()
+	total := int(hits + misses)
+	rate := -1.0
+	if total >= 8 {
+		rate = float64(hits) / float64(total)
+	}
+	cur := k.tuneNow.Load()
+	goal := k.pickTuning(fails, total, rate, k.scout.avgRTT())
+	next := tuning{poolHi: approach(cur.poolHi, goal.poolHi), raceN: approach(cur.raceN, goal.raceN)}
+	next.poolHi = min(max(next.poolHi, min(k.cfg.PoolLo+4, k.cfg.PoolHi)), k.cfg.PoolHi)
+	next.raceN = min(max(next.raceN, 2), 12)
+	k.tuneNow.Store(&next)
+}
+
+func (k *Kitten) babysit(c *carrier) {
+	tk := time.NewTicker(5 * time.Second)
+	defer tk.Stop()
+	ticks := 0
+	for {
+		select {
+		case <-k.ctx.Done():
+			return
+		case <-c.sess.Done():
+			return
+		case <-tk.C:
+			if !c.alive() {
+				k.pool.drop(c)
+				return
+			}
+			ticks++
+			if ticks%3 == 0 {
+				c.sess.PingNow()
+			}
+			info := c.sess.Info()
+			if info.Streams == 0 && info.Idle > 55*time.Second {
+				k.pool.drop(c)
+				return
+			}
+		}
+	}
+}
