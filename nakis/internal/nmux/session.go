@@ -25,11 +25,13 @@ const (
 	silentPing    = 2 * time.Minute
 	pongTimeout   = 30 * time.Second
 	retireAfter   = time.Minute
+	writeTimeout  = 30 * time.Second
 )
 
 type Options struct {
 	Pacer            scheduler.Options
-	RawPacer         bool
+	Budget           func(delta int64) bool
+	WriteTimeout     time.Duration
 	TickMin          time.Duration
 	ProbeAfter       time.Duration
 	SilentPing       time.Duration
@@ -75,6 +77,8 @@ type Session struct {
 	halfClose     time.Duration
 	initialWindow int
 	maxWindow     int
+	writeTimeout  time.Duration
+	budget        func(int64) bool
 	draining      atomic.Bool
 }
 
@@ -110,6 +114,11 @@ func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Sessio
 		halfClose:     defaultDur(o.HalfCloseTimeout, 2*time.Minute),
 		initialWindow: defaultInt(o.InitialWindow, initialWindow),
 		maxWindow:     defaultInt(o.MaxWindow, maxWindow),
+		writeTimeout:  defaultDur(o.WriteTimeout, writeTimeout),
+		budget:        o.Budget,
+	}
+	if s.maxWindow < s.initialWindow {
+		s.maxWindow = s.initialWindow
 	}
 	if !client {
 		s.nextID = 2
@@ -272,6 +281,81 @@ func appendFrame(b []byte, typ byte, id uint32, p, q []byte) []byte {
 	return append(append(b, p...), q...)
 }
 
+func (s *Session) scan() (queued, streams, small int) {
+	s.wmu.Lock()
+	for st := s.head; st != nil; st = st.next {
+		st.mu.Lock()
+		n := len(st.out)
+		queued += n
+		streams++
+		if n > 0 && n <= 2048 {
+			small++
+		}
+		st.mu.Unlock()
+	}
+	s.wmu.Unlock()
+	return queued, streams, small
+}
+
+func countFrames(b []byte) int {
+	n := 0
+	for pos := 0; pos+headerSize <= len(b); {
+		ln := int(binary.BigEndian.Uint16(b[pos+5 : pos+7]))
+		pos += headerSize + ln
+		if pos > len(b) {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+func frameBounds(b []byte) map[int]bool {
+	out := make(map[int]bool)
+	for pos := 0; pos+headerSize <= len(b); {
+		ln := int(binary.BigEndian.Uint16(b[pos+5 : pos+7]))
+		pos += headerSize + ln
+		if pos > len(b) {
+			break
+		}
+		out[pos] = true
+	}
+	return out
+}
+
+func (s *Session) writeChunk(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
+	if c, ok := s.conn.(net.Conn); ok && s.writeTimeout > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+		defer c.SetWriteDeadline(time.Time{})
+	}
+	for len(p) > 0 {
+		n, err := s.conn.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+func (s *Session) drainUrgent() []byte {
+	s.wmu.Lock()
+	if len(s.urgent) == 0 {
+		s.wmu.Unlock()
+		return nil
+	}
+	out := append([]byte(nil), s.urgent...)
+	s.urgent = s.urgent[:0]
+	s.wmu.Unlock()
+	return out
+}
+
 func (s *Session) writeLoop() {
 	var buf []byte
 	for {
@@ -284,20 +368,15 @@ func (s *Session) writeLoop() {
 		for {
 			s.wmu.Lock()
 			urgent := len(s.urgent)
-			queued := 0
-			streams := 0
-			for st := s.head; st != nil; st = st.next {
-				st.mu.Lock()
-				queued += len(st.out)
-				st.mu.Unlock()
-				streams++
-			}
 			s.wmu.Unlock()
+			queued, streams, small := s.scan()
 			if urgent == 0 && queued == 0 {
 				break
 			}
 			rtt := time.Duration(s.rtt.Load())
-			plan := s.agg.Plan(queued, urgent, streams, rtt, time.Now())
+			plan := s.agg.Plan(scheduler.Input{
+				Queued: queued, Urgent: urgent, Streams: streams, Small: small, RTT: rtt, Now: time.Now(),
+			})
 			if !plan.Urgent && plan.Delay > 0 {
 				tm := time.NewTimer(plan.Delay)
 			wait:
@@ -309,32 +388,24 @@ func (s *Session) writeLoop() {
 						tm.Stop()
 						return
 					case <-s.wake:
-						s.wmu.Lock()
-						u := len(s.urgent)
-						s.wmu.Unlock()
-						if u > 0 {
-							tm.Stop()
-							break wait
-						}
+						tm.Stop()
+						break wait
 					}
 				}
 			}
 			s.wmu.Lock()
-			queued = 0
-			for st := s.head; st != nil; st = st.next {
-				st.mu.Lock()
-				queued += len(st.out)
-				st.mu.Unlock()
-			}
 			hasUrgent := len(s.urgent) > 0
 			s.wmu.Unlock()
+			queued, streams, small = s.scan()
 			if !hasUrgent && queued == 0 {
 				break
 			}
 			buf = s.batch(buf[:0], plan.Batch, plan.Frame)
+			frames := countFrames(buf)
 			t0 := time.Now()
 			chunks := s.agg.Chunks(len(buf))
 			off := 0
+			bounds := frameBounds(buf)
 			for _, n := range chunks {
 				if n > len(buf)-off {
 					n = len(buf) - off
@@ -342,16 +413,23 @@ func (s *Session) writeLoop() {
 				if n <= 0 {
 					continue
 				}
-				if _, err := s.conn.Write(buf[off : off+n]); err != nil {
-					if off > 0 {
-						s.agg.Flush(off, time.Since(t0), queued)
-					}
+				if err := s.writeChunk(buf[off : off+n]); err != nil {
+					s.agg.Report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
 					s.fail(err)
 					return
 				}
 				off += n
+				if bounds[off] {
+					if u := s.drainUrgent(); len(u) > 0 {
+						if err := s.writeChunk(u); err != nil {
+							s.agg.Report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
+							s.fail(err)
+							return
+						}
+					}
+				}
 			}
-			s.agg.Flush(len(buf), time.Since(t0), queued)
+			s.agg.Report(scheduler.Sample{Bytes: len(buf), Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: true})
 			if len(buf) == 0 {
 				break
 			}
@@ -360,6 +438,29 @@ func (s *Session) writeLoop() {
 			buf = nil
 		}
 	}
+}
+
+func (s *Session) popSmall() *Stream {
+	var prev *Stream
+	for st := s.head; st != nil; prev, st = st, st.next {
+		st.mu.Lock()
+		small := len(st.out) > 0 && len(st.out) <= 2048 && st.credit > 0
+		st.mu.Unlock()
+		if !small {
+			continue
+		}
+		if prev == nil {
+			s.head = st.next
+		} else {
+			prev.next = st.next
+		}
+		if st.next == nil {
+			s.tail = prev
+		}
+		st.next = nil
+		return st
+	}
+	return nil
 }
 
 func (s *Session) batch(b []byte, limit, frame int) []byte {
@@ -374,7 +475,10 @@ func (s *Session) batch(b []byte, limit, frame int) []byte {
 	b = append(b, s.urgent...)
 	s.urgent = s.urgent[:0]
 	for end := len(b) + limit; len(b) < end && s.head != nil; {
-		st := s.pop()
+		st := s.popSmall()
+		if st == nil {
+			st = s.pop()
+		}
 		var more bool
 		b, more = st.take(b, frame)
 		if st.queued = more; more {
@@ -493,10 +597,8 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 			return errProtocol
 		}
 		inc := binary.BigEndian.Uint32(p)
-		if inc > 1<<30 {
+		if inc > 1<<30 || !st.addCredit(int(inc)) {
 			st.refuse()
-		} else {
-			st.addCredit(int(inc))
 		}
 	case frameDgram:
 		st.receiveDgram(p)
@@ -622,9 +724,6 @@ func (s *Session) Info() Info {
 }
 
 func pacerFor(o Options) *scheduler.Pacer {
-	if o.RawPacer {
-		return scheduler.NewWith(o.Pacer)
-	}
 	if o.Pacer.FloorBatch == 0 && o.Pacer.CeilBatch == 0 {
 		return scheduler.New()
 	}

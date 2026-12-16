@@ -27,9 +27,10 @@ const (
 	udpIdleDefault          = 300 * time.Second
 	handshakeSlotLimit      = 128
 	serverHandshakeTimeout  = 10 * time.Second
+	writeTimeoutDefault     = 20 * time.Second
 )
 
-func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int) nmux.Options {
+func buildMuxOptions(up bool, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int) nmux.Options {
 	o := scheduler.DefaultOptions()
 	if sendPack > 0 {
 		o.Pack = sendPack
@@ -47,6 +48,7 @@ func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail 
 	}
 	return nmux.Options{
 		Pacer:            o,
+		WriteTimeout:     writeTimeoutDefault,
 		InitialWindow:    window,
 		MaxWindow:        maxWindow,
 		TickMin:          3 * time.Second,
@@ -58,11 +60,11 @@ func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail 
 }
 
 func clientMuxOptions(cfg config.ClientConfig) nmux.Options {
-	return buildMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
+	return buildMuxOptions(true, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
 }
 
 func serverMuxOptions(cfg config.ServerConfig) nmux.Options {
-	return buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
+	return buildMuxOptions(false, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
 }
 
 func dohLookup(r *doh.Resolver) func(context.Context, string) ([]net.IPAddr, error) {

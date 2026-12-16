@@ -34,6 +34,8 @@ type replayConn struct {
 	closed     bool
 	buf        []byte
 	replays    int
+	rdl        time.Time
+	wdl        time.Time
 }
 
 func newReplayConn(k *Kitten, ctx context.Context, addr []byte, st *nmux.Stream, c *carrier) *replayConn {
@@ -129,15 +131,22 @@ func (c *replayConn) Write(p []byte) (int, error) {
 		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
+	if err := c.ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return 0, err
+	}
 	c.mu.Unlock()
-	_, err := s.Write(p)
+	n, err := s.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		if c.retryLocked(s, err) {
 			return len(p), nil
 		}
-		return 0, err
+		return n, err
 	}
-	return len(p), nil
+	return n, nil
 }
 
 func (c *replayConn) replay(failed *nmux.Stream, cause error) bool {
@@ -163,16 +172,31 @@ func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
 	}
 	data := append([]byte(nil), c.buf...)
 	writeDone := c.writeDone
+	rdl, wdl := c.rdl, c.wdl
 	c.mu.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return false
+	}
 	ns, nc, err := c.k.openStream(c.ctx, nmux.KindStream, c.addr)
 	if err != nil {
 		return false
 	}
+	if !rdl.IsZero() {
+		_ = ns.SetReadDeadline(rdl)
+	}
+	if !wdl.IsZero() {
+		_ = ns.SetWriteDeadline(wdl)
+	}
 	if len(data) > 0 {
-		if _, err := ns.Write(data); err != nil {
+		n, err := ns.Write(data)
+		if err != nil || n != len(data) {
 			_ = ns.Abort()
 			return false
 		}
+	}
+	if err := c.ctx.Err(); err != nil {
+		_ = ns.Abort()
+		return false
 	}
 	if writeDone {
 		_ = ns.CloseWrite()
@@ -259,6 +283,7 @@ func (c *replayConn) RemoteAddr() net.Addr {
 
 func (c *replayConn) SetDeadline(t time.Time) error {
 	c.mu.Lock()
+	c.rdl, c.wdl = t, t
 	s := c.cur
 	c.mu.Unlock()
 	if s == nil {
@@ -269,6 +294,7 @@ func (c *replayConn) SetDeadline(t time.Time) error {
 
 func (c *replayConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
+	c.rdl = t
 	s := c.cur
 	c.mu.Unlock()
 	if s == nil {
@@ -279,6 +305,7 @@ func (c *replayConn) SetReadDeadline(t time.Time) error {
 
 func (c *replayConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
+	c.wdl = t
 	s := c.cur
 	c.mu.Unlock()
 	if s == nil {

@@ -32,6 +32,7 @@ type Stream struct {
 	finRecv   bool
 	closed    bool
 	dgrams    [][]byte
+	charged   int
 
 	readable, writable chan struct{}
 	rdl, wdl           deadline
@@ -78,6 +79,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 		if st.off < len(st.buf) {
 			n := copy(p, st.buf[st.off:])
 			st.off += n
+			st.releaseLocked(n)
 			if st.off == len(st.buf) {
 				st.off = 0
 				st.buf = st.buf[:0]
@@ -112,8 +114,14 @@ func (st *Stream) consumed(n int) int {
 	now := time.Now()
 	rtt := st.sess.rtt.Load()
 	if st.window < st.sess.maxWindow && float64(now.Sub(st.epoch))*float64(st.window) < float64(inc)*2*float64(rtt) {
-		inc += st.window
-		st.window *= 2
+		newWin := st.window * 2
+		if newWin > st.sess.maxWindow {
+			newWin = st.sess.maxWindow
+		}
+		if newWin > st.window {
+			inc += newWin - st.window
+			st.window = newWin
+		}
 	}
 	st.epoch = now
 	return inc
@@ -209,6 +217,7 @@ func (st *Stream) Close() error {
 	st.closed = true
 	graceful, finSent := st.finRecv, st.finSent
 	st.end(net.ErrClosed)
+	st.releaseLocked(st.charged)
 	st.buf, st.dgrams = nil, nil
 	st.mu.Unlock()
 	switch {
@@ -237,6 +246,33 @@ func (st *Stream) end(err error) {
 	notify(st.writable)
 }
 
+func (st *Stream) chargeLocked(n int) bool {
+	if n <= 0 {
+		return true
+	}
+	if st.sess.budget != nil && !st.sess.budget(int64(n)) {
+		return false
+	}
+	st.charged += n
+	return true
+}
+
+func (st *Stream) releaseLocked(n int) {
+	if n <= 0 {
+		return
+	}
+	if n > st.charged {
+		n = st.charged
+	}
+	if n <= 0 {
+		return
+	}
+	if st.sess.budget != nil {
+		st.sess.budget(-int64(n))
+	}
+	st.charged -= n
+}
+
 func (st *Stream) receive(p []byte) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -244,6 +280,9 @@ func (st *Stream) receive(p []byte) error {
 		return nil
 	}
 	if st.finRecv || len(st.buf)-st.off+len(p) > st.window {
+		return errProtocol
+	}
+	if !st.chargeLocked(len(p)) {
 		return errProtocol
 	}
 	if st.off > 0 && len(st.buf)+len(p) > cap(st.buf) {
@@ -273,14 +312,26 @@ func (st *Stream) receiveFin() {
 	}
 }
 
-func (st *Stream) addCredit(n int) {
+func (st *Stream) addCredit(n int) bool {
+	if n <= 0 {
+		return true
+	}
 	st.mu.Lock()
+	limit := st.sess.maxWindow
+	if limit <= 0 {
+		limit = st.window
+	}
+	if st.credit > limit-n {
+		st.mu.Unlock()
+		return false
+	}
 	st.credit += n
 	pending := len(st.out) > 0
 	st.mu.Unlock()
 	if pending {
 		st.sess.schedule(st)
 	}
+	return true
 }
 
 func (st *Stream) abort() {
@@ -366,6 +417,7 @@ func (st *Stream) Abort() error {
 		st.halfTimer = nil
 	}
 	st.end(ErrReset)
+	st.releaseLocked(st.charged)
 	st.buf, st.dgrams = nil, nil
 	st.mu.Unlock()
 	st.sess.control(frameReset, st.id, nil, nil)

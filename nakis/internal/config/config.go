@@ -23,20 +23,21 @@ type ECHKey struct {
 }
 
 type ClientConfig struct {
-	Listen     string   `json:"listen"`
-	Server     string   `json:"server"`
-	UUID       string   `json:"uuid"`
-	LogLevel   string   `json:"log_level"`
-	SNI        string   `json:"sni"`
-	TLSPins    []string `json:"tls_pins"`
-	ECHConfig  string   `json:"ech_config"`
-	DoH        []string `json:"doh"`
-	MaxStreams int      `json:"max_streams"`
-	Window     int      `json:"window"`
-	MaxWindow  int      `json:"max_window"`
-	SendPack   int      `json:"send_pack"`
-	SendTail   int      `json:"send_tail"`
-	ShapeUp    [][2]int `json:"shape_up"`
+	Listen      string   `json:"listen"`
+	Server      string   `json:"server"`
+	UUID        string   `json:"uuid"`
+	LogLevel    string   `json:"log_level"`
+	SNI         string   `json:"sni"`
+	TLSPins     []string `json:"tls_pins"`
+	ECHConfig   string   `json:"ech_config"`
+	DoH         []string `json:"doh"`
+	MaxCarriers int      `json:"max_carriers"`
+	MaxStreams  int      `json:"max_streams"`
+	Window      int      `json:"window"`
+	MaxWindow   int      `json:"max_window"`
+	SendPack    int      `json:"send_pack"`
+	SendTail    int      `json:"send_tail"`
+	ShapeUp     [][2]int `json:"shape_up"`
 }
 
 type ServerConfig struct {
@@ -57,21 +58,22 @@ type ServerConfig struct {
 
 func DefaultClient() ClientConfig {
 	return ClientConfig{
-		MaxStreams: 128,
-		Window:     1 << 20,
-		MaxWindow:  32 << 20,
-		SendPack:   20 << 10,
-		SendTail:   512,
-		Listen:     "127.0.0.1:1080",
-		LogLevel:   "info",
+		MaxCarriers: 32,
+		MaxStreams:  128,
+		Window:      256 << 10,
+		MaxWindow:   8 << 20,
+		SendPack:    20 << 10,
+		SendTail:    512,
+		Listen:      "127.0.0.1:1080",
+		LogLevel:    "info",
 	}
 }
 
 func DefaultServer() ServerConfig {
 	return ServerConfig{
 		MaxStreams: 1024,
-		Window:     1 << 20,
-		MaxWindow:  32 << 20,
+		Window:     256 << 10,
+		MaxWindow:  8 << 20,
 		SendPack:   32 << 10,
 		SendTail:   512,
 		Listen:     "0.0.0.0:8443",
@@ -213,6 +215,7 @@ func (c *ClientConfig) Tidy() error {
 	if c.ECHConfig != "" && c.SNI == "" {
 		return errors.New("ech needs \"sni\"")
 	}
+	c.MaxCarriers = clampInt(c.MaxCarriers, 1, 256)
 	c.MaxStreams = clampInt(c.MaxStreams, 1, 8192)
 	c.Window = clampInt(c.Window, 16<<10, 256<<20)
 	c.MaxWindow = clampInt(c.MaxWindow, c.Window, 256<<20)

@@ -353,14 +353,16 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		logger: logger,
 		ctx:    ctx,
 		cancel: cancel,
-		pool:   newFurPool(poolHiDefault, cfg.MaxStreams),
+		pool:   newFurPool(cfg.MaxCarriers, cfg.MaxStreams),
 		want:   poolLoDefault,
 		active: map[*sessionRef]struct{}{},
 		kick:   make(chan struct{}, 1),
 	}
-	k.tuneFast = tuning{poolHi: poolHiDefault, raceN: 10}
-	k.tuneMid = tuning{poolHi: poolHiDefault, raceN: 3}
-	k.tuneSlow = tuning{poolHi: poolLoDefault + 8, raceN: 3}
+	hi := max(cfg.MaxCarriers, 1)
+	loHi := min(poolLoDefault+8, hi)
+	k.tuneFast = tuning{poolHi: hi, raceN: 10}
+	k.tuneMid = tuning{poolHi: hi, raceN: 3}
+	k.tuneSlow = tuning{poolHi: max(loHi, min(poolLoDefault+8, hi)), raceN: 3}
 	k.pool.onAdd = k.babysit
 	k.muxOpts = clientMuxOptions(cfg)
 	mid := k.tuneMid
@@ -456,7 +458,7 @@ func (k *Kitten) tick() {
 			k.calm = 0
 		}
 	}
-	k.want = min(max(k.want, poolLoDefault), min(k.tuneNow.Load().poolHi, poolHiDefault))
+	k.want = min(max(k.want, poolLoDefault), min(k.tuneNow.Load().poolHi, k.cfg.MaxCarriers))
 	k.miss = 0
 	now := k.want
 	k.mu.Unlock()
@@ -474,9 +476,9 @@ func (k *Kitten) topUp() {
 		k.mu.Unlock()
 		return
 	}
-	target := min(k.want, poolHiDefault)
+	target := min(k.want, k.cfg.MaxCarriers)
 	n := target - total
-	if n == 0 && idle == 0 && total < poolHiDefault {
+	if n == 0 && idle == 0 && total < k.cfg.MaxCarriers {
 		n = 1
 	}
 	if n > spawnCap-k.flying {
@@ -520,25 +522,49 @@ func (k *Kitten) spawn() {
 }
 
 func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
-	if c := k.pool.pick(); c != nil {
+	for {
+		if c := k.pool.pick(); c != nil {
+			k.mu.Lock()
+			k.hits++
+			k.mu.Unlock()
+			return c, nil
+		}
+		total, _ := k.pool.counts()
+		if total >= k.cfg.MaxCarriers {
+			tm := time.NewTimer(20 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return nil, ctx.Err()
+			case <-tm.C:
+			}
+			continue
+		}
 		k.mu.Lock()
-		k.hits++
+		k.miss++
+		k.misses++
 		k.mu.Unlock()
+		c, err := k.scout.race(ctx, k.tuneNow.Load().raceN)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		if !k.pool.add(c) {
+			_ = c.sess.Close()
+			tm := time.NewTimer(20 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return nil, ctx.Err()
+			case <-tm.C:
+			}
+			continue
+		}
+		c.reserved.Add(1)
 		return c, nil
 	}
-	k.mu.Lock()
-	k.miss++
-	k.misses++
-	k.mu.Unlock()
-	c, err := k.scout.race(ctx, k.tuneNow.Load().raceN)
-	if err != nil {
-		return nil, err
-	}
-	if !k.pool.add(c) {
-		return nil, errors.New("carrier limit reached")
-	}
-	c.reserved.Add(1)
-	return c, nil
 }
 
 func (k *Kitten) openStream(ctx context.Context, kind byte, addr []byte) (*nmux.Stream, *carrier, error) {
@@ -1159,7 +1185,7 @@ func (k *Kitten) retune() {
 	cur := k.tuneNow.Load()
 	goal := k.pickTuning(fails, total, rate, k.scout.avgRTT())
 	next := tuning{poolHi: approach(cur.poolHi, goal.poolHi), raceN: approach(cur.raceN, goal.raceN)}
-	next.poolHi = min(max(next.poolHi, min(poolLoDefault+4, poolHiDefault)), poolHiDefault)
+	next.poolHi = min(max(next.poolHi, min(poolLoDefault+4, k.cfg.MaxCarriers)), k.cfg.MaxCarriers)
 	next.raceN = min(max(next.raceN, 2), 12)
 	k.tuneNow.Store(&next)
 }

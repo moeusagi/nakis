@@ -50,11 +50,10 @@ func normalizePin(p string) (string, error) {
 
 func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 	cfg := &tls.Config{
-		ServerName:                  o.ServerName,
-		MinVersion:                  tls.VersionTLS13,
-		NextProtos:                  []string{"http/1.1"},
-		DynamicRecordSizingDisabled: true,
-		ClientSessionCache:          tls.NewLRUClientSessionCache(64),
+		ServerName:         o.ServerName,
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{"http/1.1"},
+		ClientSessionCache: tls.NewLRUClientSessionCache(64),
 	}
 	if o.ECHConfig != "" {
 		list, err := base64.StdEncoding.DecodeString(o.ECHConfig)
@@ -105,10 +104,9 @@ func TLSServerConfig(o ServerOptions) (*tls.Config, error) {
 		return nil, fmt.Errorf("load tls_cert/tls_key: %w", err)
 	}
 	cfg := &tls.Config{
-		Certificates:                []tls.Certificate{cert},
-		MinVersion:                  tls.VersionTLS13,
-		NextProtos:                  []string{"http/1.1"},
-		DynamicRecordSizingDisabled: true,
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"http/1.1"},
 	}
 	for i, k := range o.ECHKeys {
 		conf, err := base64.StdEncoding.DecodeString(k.Config)

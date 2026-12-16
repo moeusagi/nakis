@@ -67,29 +67,30 @@ type Plan struct {
 	Frame  int
 	Urgent bool
 	Mode   Mode
-	Burst  int
 }
 
 type Input struct {
-	Queued   int
-	Urgent   int
-	Streams  int
-	Datagram int
-	RTT      time.Duration
-	Gap      time.Duration
-	Now      time.Time
+	Queued  int
+	Urgent  int
+	Streams int
+	Small   int
+	RTT     time.Duration
+	Gap     time.Duration
+	Now     time.Time
 }
 
 type Sample struct {
-	Bytes    int
-	Queued   int
-	Urgent   int
-	Streams  int
-	Datagram int
-	Took     time.Duration
-	Gap      time.Duration
-	RTT      time.Duration
-	At       time.Time
+	Bytes   int
+	Queued  int
+	Urgent  int
+	Streams int
+	Small   int
+	Frames  int
+	Took    time.Duration
+	Gap     time.Duration
+	RTT     time.Duration
+	At      time.Time
+	Success bool
 }
 
 type Stat struct {

@@ -68,6 +68,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	l.doh = doh.NewWithSystemFallback(cfg.DoH)
 	l.names = resolver.NewNames(5*time.Second, dohLookup(l.doh))
 	l.muxOpts = serverMuxOptions(cfg)
+	l.muxOpts.Budget = l.chargeMem
 	for _, addr := range cfg.DoH {
 		logger.Info("行き先を調べる DNS のお手伝いさんが来たよ", "server", addr)
 	}
@@ -165,6 +166,7 @@ func (l *Lair) closeConns(onlyIdle bool) {
 
 func (l *Lair) drainAll() {
 	l.mu.Lock()
+	l.closing = true
 	for s := range l.sessions {
 		s.GoAway()
 	}
@@ -174,7 +176,6 @@ func (l *Lair) drainAll() {
 		l.wg.Wait()
 		close(done)
 	}()
-	l.closeConns(true)
 	select {
 	case <-done:
 		return
@@ -288,14 +289,23 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	}
 }
 
-func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
-	cost := int64(l.cfg.MaxWindow)
-	if l.streamMem.Add(cost) > 512<<20 {
-		l.streamMem.Add(-cost)
-		_ = st.Abort()
-		return
+func (l *Lair) chargeMem(delta int64) bool {
+	for {
+		cur := l.streamMem.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if delta > 0 && next > 512<<20 {
+			return false
+		}
+		if l.streamMem.CompareAndSwap(cur, next) {
+			return true
+		}
 	}
-	defer l.streamMem.Add(-cost)
+}
+
+func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 	defer st.Close()
 	switch st.Kind() {
 	case nmux.KindStream:
@@ -440,10 +450,8 @@ func (l *Lair) dialer() *net.Dialer {
 		Timeout:   serverDialTimeout,
 		KeepAlive: keepaliveDefault,
 		Control: func(network, address string, rc syscall.RawConn) error {
-			if true {
-				if host, _, err := net.SplitHostPort(address); err == nil && isPrivate(host) {
-					return errPrivate
-				}
+			if host, _, err := net.SplitHostPort(address); err == nil && isPrivate(host) {
+				return errPrivate
 			}
 			if cc != nil {
 				return cc(network, address, rc)
