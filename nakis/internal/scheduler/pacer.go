@@ -7,9 +7,9 @@ import (
 )
 
 type Pacer struct {
-	mu   sync.Mutex
-	ctrl *controller
-	last time.Time
+	mu       sync.Mutex
+	ctrl     *controller
+	lastSend time.Time
 }
 
 func New() *Pacer {
@@ -25,10 +25,12 @@ func (p *Pacer) Plan(in Input) Plan {
 	if in.Now.IsZero() {
 		in.Now = time.Now()
 	}
-	if in.Gap <= 0 && !p.last.IsZero() {
-		in.Gap = in.Now.Sub(p.last)
+	if in.Gap <= 0 && !p.lastSend.IsZero() {
+		in.Gap = in.Now.Sub(p.lastSend)
+		if in.Gap < 0 {
+			in.Gap = 0
+		}
 	}
-	p.last = in.Now
 	p.mu.Unlock()
 	return p.ctrl.plan(in)
 }
@@ -37,6 +39,9 @@ func (p *Pacer) Report(s Sample) {
 	if s.At.IsZero() {
 		s.At = time.Now()
 	}
+	p.mu.Lock()
+	p.lastSend = s.At
+	p.mu.Unlock()
 	p.ctrl.report(s)
 }
 
@@ -61,17 +66,18 @@ func (p *Pacer) Chunks(n int) []int {
 		return nil
 	}
 	p.ctrl.mu.Lock()
-	shape := p.ctrl.shape
-	shape = append([]Range(nil), shape...)
+	shape := append([]Range(nil), p.ctrl.shape...)
 	p.ctrl.mu.Unlock()
 	if len(shape) == 0 {
 		return []int{n}
 	}
-	out := make([]int, 0, len(shape))
-	for n > 0 {
+	const maxShapeChunks = 16
+	const tailChunk = 8 << 10
+	out := make([]int, 0, maxShapeChunks+8)
+	for n > 0 && len(out) < maxShapeChunks {
 		progress := false
 		for _, r := range shape {
-			if n <= 0 {
+			if n <= 0 || len(out) >= maxShapeChunks {
 				break
 			}
 			if r.Min < 1 {
@@ -95,9 +101,16 @@ func (p *Pacer) Chunks(n int) []int {
 			progress = true
 		}
 		if !progress {
-			out = append(out, n)
 			break
 		}
+	}
+	for n > 0 {
+		w := tailChunk
+		if w > n {
+			w = n
+		}
+		out = append(out, w)
+		n -= w
 	}
 	return out
 }

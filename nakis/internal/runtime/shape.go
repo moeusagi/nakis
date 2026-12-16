@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"github.com/n-yarvex/nakis/internal/autotune"
 	"github.com/n-yarvex/nakis/internal/doh"
 	"net"
 	"time"
@@ -22,16 +23,19 @@ const (
 	halfCloseDefault        = 120 * time.Second
 	serverDialTimeout       = 5 * time.Second
 	shutdownTimeoutDefault  = 20 * time.Second
+	shutdownGrace           = 200 * time.Millisecond
 	maxConnsDefault         = 4096
 	serverMaxStreams        = 1024
 	udpIdleDefault          = 300 * time.Second
 	handshakeSlotLimit      = 128
 	serverHandshakeTimeout  = 10 * time.Second
-	writeTimeoutDefault     = 20 * time.Second
+	writeTimeoutDefault     = 5 * time.Second
+	acquireTimeoutDefault   = 10 * time.Second
 )
 
-func buildMuxOptions(up bool, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int) nmux.Options {
+func buildMuxOptions(up bool, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Machine) nmux.Options {
 	o := scheduler.DefaultOptions()
+	o.Tuner = tuner
 	if sendPack > 0 {
 		o.Pack = sendPack
 		if o.CeilBatch > sendPack {
@@ -59,12 +63,12 @@ func buildMuxOptions(up bool, window, maxWindow, sendPack, sendTail int, shapeUp
 	}
 }
 
-func clientMuxOptions(cfg config.ClientConfig) nmux.Options {
-	return buildMuxOptions(true, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
+func clientMuxOptions(cfg config.ClientConfig, tuner *autotune.Machine) nmux.Options {
+	return buildMuxOptions(true, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
-func serverMuxOptions(cfg config.ServerConfig) nmux.Options {
-	return buildMuxOptions(false, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp)
+func serverMuxOptions(cfg config.ServerConfig, tuner *autotune.Machine) nmux.Options {
+	return buildMuxOptions(false, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
 func dohLookup(r *doh.Resolver) func(context.Context, string) ([]net.IPAddr, error) {

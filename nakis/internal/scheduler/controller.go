@@ -24,8 +24,6 @@ type snapshot struct {
 	queue      time.Duration
 	goodput    float64
 	mode       Mode
-	hold       int
-	cooldown   int
 }
 
 type controller struct {
@@ -81,6 +79,10 @@ func newController(o Options) *controller {
 	if o.Hold < 1 {
 		o.Hold = 4
 	}
+	auto := o.Tuner
+	if auto == nil {
+		auto = autotune.New(autotune.DefaultBounds())
+	}
 	return &controller{
 		opt:     o,
 		batch:   o.StartBatch,
@@ -88,7 +90,7 @@ func newController(o Options) *controller {
 		delay:   300 * time.Microsecond,
 		mode:    ModeCalm,
 		history: newRing[Sample](o.History),
-		auto:    autotune.New(autotune.DefaultBounds()),
+		auto:    auto,
 		dec: autotune.Decision{
 			Batch: o.StartBatch,
 			Frame: 8 << 10,

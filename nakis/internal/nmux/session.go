@@ -58,6 +58,8 @@ type Session struct {
 	urgent []byte
 	head   *Stream
 	tail   *Stream
+	shead  *Stream
+	stail  *Stream
 	wake   chan struct{}
 
 	rtt           atomic.Int64
@@ -249,6 +251,10 @@ func (s *Session) datagram(id uint32, p []byte) {
 func (s *Session) schedule(st *Stream) {
 	s.wmu.Lock()
 	if !st.queued {
+		st.mu.Lock()
+		small := st.credit > 0 && len(st.out) > 0 && len(st.out) <= 2048
+		st.mu.Unlock()
+		st.queueSmall = small
 		st.queued = true
 		s.push(st)
 	}
@@ -257,6 +263,15 @@ func (s *Session) schedule(st *Stream) {
 }
 
 func (s *Session) push(st *Stream) {
+	if st.queueSmall {
+		if s.stail == nil {
+			s.shead = st
+		} else {
+			s.stail.next = st
+		}
+		s.stail = st
+		return
+	}
 	if s.tail == nil {
 		s.head = st
 	} else {
@@ -265,12 +280,30 @@ func (s *Session) push(st *Stream) {
 	s.tail = st
 }
 
-func (s *Session) pop() *Stream {
+func (s *Session) popQ(small bool) *Stream {
+	if small {
+		st := s.shead
+		if st == nil {
+			return nil
+		}
+		s.shead = st.next
+		if s.shead == nil {
+			s.stail = nil
+		}
+		st.next = nil
+		st.queued, st.queueSmall = false, false
+		return st
+	}
 	st := s.head
-	if s.head = st.next; s.head == nil {
+	if st == nil {
+		return nil
+	}
+	s.head = st.next
+	if s.head == nil {
 		s.tail = nil
 	}
 	st.next = nil
+	st.queued, st.queueSmall = false, false
 	return st
 }
 
@@ -283,17 +316,20 @@ func appendFrame(b []byte, typ byte, id uint32, p, q []byte) []byte {
 
 func (s *Session) scan() (queued, streams, small int) {
 	s.wmu.Lock()
+	defer s.wmu.Unlock()
 	for st := s.head; st != nil; st = st.next {
 		st.mu.Lock()
-		n := len(st.out)
-		queued += n
-		streams++
-		if n > 0 && n <= 2048 {
-			small++
-		}
+		queued += len(st.out)
 		st.mu.Unlock()
+		streams++
 	}
-	s.wmu.Unlock()
+	for st := s.shead; st != nil; st = st.next {
+		st.mu.Lock()
+		queued += len(st.out)
+		st.mu.Unlock()
+		streams++
+		small++
+	}
 	return queued, streams, small
 }
 
@@ -310,15 +346,15 @@ func countFrames(b []byte) int {
 	return n
 }
 
-func frameBounds(b []byte) map[int]bool {
-	out := make(map[int]bool)
+func frameEnds(b []byte) []int {
+	var out []int
 	for pos := 0; pos+headerSize <= len(b); {
 		ln := int(binary.BigEndian.Uint16(b[pos+5 : pos+7]))
 		pos += headerSize + ln
 		if pos > len(b) {
 			break
 		}
-		out[pos] = true
+		out = append(out, pos)
 	}
 	return out
 }
@@ -328,7 +364,20 @@ func (s *Session) writeChunk(p []byte) error {
 		return nil
 	}
 	if c, ok := s.conn.(net.Conn); ok && s.writeTimeout > 0 {
-		_ = c.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+		timeout := s.writeTimeout
+		if rtt := time.Duration(s.rtt.Load()); rtt > 0 {
+			d := 2 * rtt
+			if d < time.Second {
+				d = time.Second
+			}
+			if d > 5*time.Second {
+				d = 5 * time.Second
+			}
+			if d < timeout {
+				timeout = d
+			}
+		}
+		_ = c.SetWriteDeadline(time.Now().Add(timeout))
 		defer c.SetWriteDeadline(time.Time{})
 	}
 	for len(p) > 0 {
@@ -405,7 +454,8 @@ func (s *Session) writeLoop() {
 			t0 := time.Now()
 			chunks := s.agg.Chunks(len(buf))
 			off := 0
-			bounds := frameBounds(buf)
+			bounds := frameEnds(buf)
+			bi := 0
 			for _, n := range chunks {
 				if n > len(buf)-off {
 					n = len(buf) - off
@@ -419,7 +469,10 @@ func (s *Session) writeLoop() {
 					return
 				}
 				off += n
-				if bounds[off] {
+				for bi < len(bounds) && bounds[bi] < off {
+					bi++
+				}
+				if bi < len(bounds) && bounds[bi] == off {
 					if u := s.drainUrgent(); len(u) > 0 {
 						if err := s.writeChunk(u); err != nil {
 							s.agg.Report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
@@ -440,29 +493,6 @@ func (s *Session) writeLoop() {
 	}
 }
 
-func (s *Session) popSmall() *Stream {
-	var prev *Stream
-	for st := s.head; st != nil; prev, st = st, st.next {
-		st.mu.Lock()
-		small := len(st.out) > 0 && len(st.out) <= 2048 && st.credit > 0
-		st.mu.Unlock()
-		if !small {
-			continue
-		}
-		if prev == nil {
-			s.head = st.next
-		} else {
-			prev.next = st.next
-		}
-		if st.next == nil {
-			s.tail = prev
-		}
-		st.next = nil
-		return st
-	}
-	return nil
-}
-
 func (s *Session) batch(b []byte, limit, frame int) []byte {
 	if limit <= 0 {
 		limit = batchSize
@@ -474,14 +504,31 @@ func (s *Session) batch(b []byte, limit, frame int) []byte {
 	defer s.wmu.Unlock()
 	b = append(b, s.urgent...)
 	s.urgent = s.urgent[:0]
-	for end := len(b) + limit; len(b) < end && s.head != nil; {
-		st := s.popSmall()
+	smallQuota := 4
+	for end := len(b) + limit; len(b) < end; {
+		var st *Stream
+		if smallQuota > 0 {
+			st = s.popQ(true)
+			if st != nil {
+				smallQuota--
+			}
+		}
 		if st == nil {
-			st = s.pop()
+			st = s.popQ(false)
+		}
+		if st == nil {
+			st = s.popQ(true)
+		}
+		if st == nil {
+			break
 		}
 		var more bool
 		b, more = st.take(b, frame)
-		if st.queued = more; more {
+		if more {
+			st.mu.Lock()
+			st.queueSmall = len(st.out) > 0 && len(st.out) <= 2048
+			st.mu.Unlock()
+			st.queued = true
 			s.push(st)
 		}
 	}
@@ -635,6 +682,7 @@ func (s *Session) keepalive() {
 func (s *Session) check(now int64) {
 	recv, pinged := s.lastRecv.Load(), s.pinged.Load()
 	if pinged > recv && now-pinged > int64(s.pongTimeout) && s.lastRecv.Load() == recv {
+		s.agg.Report(scheduler.Sample{RTT: time.Duration(s.rtt.Load()), Streams: s.NumStreams(), At: time.Now(), Success: false})
 		s.fail(errSilent)
 		return
 	}

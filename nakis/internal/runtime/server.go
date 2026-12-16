@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/n-yarvex/nakis/internal/autotune"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -43,6 +44,7 @@ type Lair struct {
 	logger    *slog.Logger
 	doh       *doh.Resolver
 	tlsCfg    *tls.Config
+	tuner     *autotune.Machine
 	muxOpts   nmux.Options
 
 	mu       sync.Mutex
@@ -67,7 +69,8 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	}
 	l.doh = doh.NewWithSystemFallback(cfg.DoH)
 	l.names = resolver.NewNames(5*time.Second, dohLookup(l.doh))
-	l.muxOpts = serverMuxOptions(cfg)
+	l.tuner = autotune.New(autotune.DefaultBounds())
+	l.muxOpts = serverMuxOptions(cfg, l.tuner)
 	l.muxOpts.Budget = l.chargeMem
 	for _, addr := range cfg.DoH {
 		logger.Info("行き先を調べる DNS のお手伝いさんが来たよ", "server", addr)
@@ -179,6 +182,12 @@ func (l *Lair) drainAll() {
 	select {
 	case <-done:
 		return
+	case <-time.After(shutdownGrace):
+	}
+	l.closeConns(true)
+	select {
+	case <-done:
+		return
 	case <-time.After(shutdownTimeoutDefault):
 		l.logger.Warn("まだ配達中の小トンネルがあるから、もうちょっとだけ待つにゃ…")
 	}
@@ -270,16 +279,26 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		if err != nil {
 			return
 		}
-		if open.Add(1) > int32(l.cfg.MaxStreams) {
+		l.mu.Lock()
+		if l.closing {
+			l.mu.Unlock()
 			_ = st.Abort()
+			continue
+		}
+		if open.Add(1) > int32(l.cfg.MaxStreams) {
 			open.Add(-1)
+			l.mu.Unlock()
+			_ = st.Abort()
 			continue
 		}
 		mark.busy.Add(1)
+		l.mu.Unlock()
 		go func(st *nmux.Stream) {
 			defer func() {
 				open.Add(-1)
+				l.mu.Lock()
 				mark.busy.Add(-1)
+				l.mu.Unlock()
 				if r := recover(); r != nil {
 					l.logger.Error("小さなストリームがちょっと暴れたけど（ぎゅっと抱きしめたよ）", "err", r)
 				}

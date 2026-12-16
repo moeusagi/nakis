@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/n-yarvex/nakis/internal/autotune"
 	"io"
 	"log/slog"
 	"math/rand"
@@ -75,10 +76,32 @@ type furPool struct {
 	closed      bool
 	onAdd       func(*carrier)
 	seq         atomic.Uint64
+	changed     chan struct{}
 }
 
 func newFurPool(maxCarriers, maxStreams int) *furPool {
-	return &furPool{maxCarriers: maxCarriers, maxStreams: maxStreams}
+	return &furPool{maxCarriers: maxCarriers, maxStreams: maxStreams, changed: make(chan struct{})}
+}
+
+func (p *furPool) notifyLocked() {
+	if p.changed == nil {
+		p.changed = make(chan struct{})
+		return
+	}
+	close(p.changed)
+	p.changed = make(chan struct{})
+}
+
+func (p *furPool) notify() {
+	p.mu.Lock()
+	p.notifyLocked()
+	p.mu.Unlock()
+}
+
+func (p *furPool) waitCh() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.changed
 }
 
 func (p *furPool) add(c *carrier) bool {
@@ -87,8 +110,8 @@ func (p *furPool) add(c *carrier) bool {
 	}
 	c.seq = p.seq.Add(1)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		_ = c.sess.Close()
 		return false
 	}
@@ -111,12 +134,16 @@ func (p *furPool) add(c *carrier) bool {
 		}
 	}
 	if len(p.all) >= p.maxCarriers {
+		p.mu.Unlock()
 		_ = c.sess.Close()
 		return false
 	}
 	p.all = append(p.all, c)
-	if p.onAdd != nil {
-		go p.onAdd(c)
+	onAdd := p.onAdd
+	p.notifyLocked()
+	p.mu.Unlock()
+	if onAdd != nil {
+		go onAdd(c)
 	}
 	return true
 }
@@ -180,6 +207,7 @@ func (p *furPool) drop(c *carrier) {
 			break
 		}
 	}
+	p.notifyLocked()
 	p.mu.Unlock()
 	_ = c.sess.Close()
 }
@@ -253,6 +281,7 @@ func (p *furPool) closeAll() {
 	p.closed = true
 	all := p.all
 	p.all = nil
+	p.notifyLocked()
 	p.mu.Unlock()
 	for _, c := range all {
 		_ = c.sess.Close()
@@ -297,6 +326,7 @@ type Kitten struct {
 	tlsCfg  *tls.Config
 	scout   *scout
 	muxOpts nmux.Options
+	tuner   *autotune.Machine
 	pool    *furPool
 	logger  *slog.Logger
 
@@ -354,6 +384,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		ctx:    ctx,
 		cancel: cancel,
 		pool:   newFurPool(cfg.MaxCarriers, cfg.MaxStreams),
+		tuner:  autotune.New(autotune.DefaultBounds()),
 		want:   poolLoDefault,
 		active: map[*sessionRef]struct{}{},
 		kick:   make(chan struct{}, 1),
@@ -364,7 +395,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	k.tuneMid = tuning{poolHi: hi, raceN: 3}
 	k.tuneSlow = tuning{poolHi: max(loHi, min(poolLoDefault+8, hi)), raceN: 3}
 	k.pool.onAdd = k.babysit
-	k.muxOpts = clientMuxOptions(cfg)
+	k.muxOpts = clientMuxOptions(cfg, k.tuner)
 	mid := k.tuneMid
 	k.tuneNow.Store(&mid)
 	k.scout = &scout{
@@ -531,12 +562,13 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 		}
 		total, _ := k.pool.counts()
 		if total >= k.cfg.MaxCarriers {
-			tm := time.NewTimer(20 * time.Millisecond)
+			ch := k.pool.waitCh()
 			select {
 			case <-ctx.Done():
-				tm.Stop()
 				return nil, ctx.Err()
-			case <-tm.C:
+			case <-k.ctx.Done():
+				return nil, k.ctx.Err()
+			case <-ch:
 			}
 			continue
 		}
@@ -553,12 +585,13 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 		}
 		if !k.pool.add(c) {
 			_ = c.sess.Close()
-			tm := time.NewTimer(20 * time.Millisecond)
+			ch := k.pool.waitCh()
 			select {
 			case <-ctx.Done():
-				tm.Stop()
 				return nil, ctx.Err()
-			case <-tm.C:
+			case <-k.ctx.Done():
+				return nil, k.ctx.Err()
+			case <-ch:
 			}
 			continue
 		}
@@ -686,6 +719,7 @@ func (k *Kitten) ServeSOCKS5(ctx context.Context, listenAddr string) error {
 
 func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionRef) {
 	defer app.Close()
+	defer k.pool.notify()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	ref.mu.Lock()
@@ -710,7 +744,9 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 	k.mu.Lock()
 	k.used++
 	k.mu.Unlock()
-	st, car, err := k.openStream(ctx, nmux.KindStream, addr)
+	acqCtx, acqCancel := context.WithTimeout(ctx, acquireTimeoutDefault)
+	st, car, err := k.openStream(acqCtx, nmux.KindStream, addr)
+	acqCancel()
 	if err != nil {
 		if ctx.Err() == nil {
 			k.logger.Warn("この小包、届けられなかったにゃ", "target", req.host+":"+strconv.Itoa(int(req.port)), "err", err)
@@ -731,6 +767,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 }
 
 func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, req socksReq) {
+	defer k.pool.notify()
 	local, lok := app.LocalAddr().(*net.TCPAddr)
 	remote, rok := app.RemoteAddr().(*net.TCPAddr)
 	if !lok || !rok {
@@ -751,7 +788,9 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 		_, _ = app.Write(replyBad)
 		return
 	}
-	st, _, err := k.openStream(ctx, nmux.KindStream, addr)
+	acqCtx, acqCancel := context.WithTimeout(ctx, acquireTimeoutDefault)
+	st, _, err := k.openStream(acqCtx, nmux.KindStream, addr)
+	acqCancel()
 	if err != nil {
 		_, _ = app.Write(replyBad)
 		return

@@ -1,6 +1,9 @@
 package scheduler
 
-import "time"
+import (
+	"github.com/n-yarvex/nakis/internal/autotune"
+	"time"
+)
 
 type Mode uint8
 
@@ -42,6 +45,7 @@ type Options struct {
 	Tail       int
 	Lull       time.Duration
 	Shape      []Range
+	Tuner      *autotune.Machine
 }
 
 func DefaultOptions() Options {
@@ -57,7 +61,7 @@ func DefaultOptions() Options {
 		Hold:       4,
 		Pack:       20 << 10,
 		Tail:       512,
-		Lull:       36 * time.Microsecond,
+		Lull:       200 * time.Microsecond,
 	}
 }
 

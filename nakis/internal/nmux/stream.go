@@ -37,9 +37,10 @@ type Stream struct {
 	readable, writable chan struct{}
 	rdl, wdl           deadline
 
-	wlock  sync.Mutex
-	queued bool
-	next   *Stream
+	wlock      sync.Mutex
+	queued     bool
+	queueSmall bool
+	next       *Stream
 }
 
 var errWriteClosed = errors.New("mux: write after CloseWrite")
@@ -82,10 +83,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 			st.releaseLocked(n)
 			if st.off == len(st.buf) {
 				st.off = 0
-				st.buf = st.buf[:0]
-				if cap(st.buf) > st.sess.initialWindow {
-					st.buf = nil
-				}
+				st.buf = nil
 			}
 			inc := st.consumed(n)
 			st.mu.Unlock()
@@ -341,6 +339,8 @@ func (st *Stream) abort() {
 		st.halfTimer = nil
 	}
 	st.end(ErrReset)
+	st.releaseLocked(st.charged)
+	st.buf, st.off, st.dgrams = nil, 0, nil
 	st.mu.Unlock()
 	st.sess.remove(st.id)
 }
@@ -352,11 +352,15 @@ func (st *Stream) refuse() {
 
 func (st *Stream) receiveDgram(p []byte) {
 	st.mu.Lock()
-	if !st.closed && len(st.dgrams) < dgramBacklog {
-		st.dgrams = append(st.dgrams, append([]byte(nil), p...))
-		notify(st.readable)
+	defer st.mu.Unlock()
+	if st.closed || len(st.dgrams) >= dgramBacklog {
+		return
 	}
-	st.mu.Unlock()
+	if !st.chargeLocked(len(p)) {
+		return
+	}
+	st.dgrams = append(st.dgrams, append([]byte(nil), p...))
+	notify(st.readable)
 }
 
 func (st *Stream) ReadDatagram() ([]byte, error) {
@@ -366,6 +370,7 @@ func (st *Stream) ReadDatagram() ([]byte, error) {
 			d := st.dgrams[0]
 			st.dgrams[0] = nil
 			st.dgrams = st.dgrams[1:]
+			st.releaseLocked(len(d))
 			st.mu.Unlock()
 			return d, nil
 		}
