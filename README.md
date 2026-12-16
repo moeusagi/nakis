@@ -2,10 +2,6 @@
 
 > **小窝在这里 →** [Telegram](https://t.me/nakis_proxy)
 
-> **首个支持Nakis协议的客户端 →** [Sakurabox](https://github.com/xingmingname/SakuraBoxForAndroid/releases/tag/v1.0.3-beta.2)
-
-> **singbox模块 →** [sing-nakis](https://github.com/n-yarvex/sing-nakis)
-
 ---
 
 ### 🧰 服务端一键脚本
