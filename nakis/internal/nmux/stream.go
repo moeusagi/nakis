@@ -46,9 +46,13 @@ type Stream struct {
 var errWriteClosed = errors.New("mux: write after CloseWrite")
 
 func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
+	w := s.initialWindow
+	if h := int(s.windowHint.Load()); h > w && h <= s.maxWindow {
+		w = h
+	}
 	return &Stream{
 		sess: s, id: id, kind: kind, addr: addr,
-		window: s.initialWindow, credit: s.initialWindow, epoch: time.Now(),
+		window: w, credit: w, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
 	}
 }

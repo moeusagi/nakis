@@ -79,23 +79,31 @@ func newController(o Options) *controller {
 	if o.Hold < 1 {
 		o.Hold = 4
 	}
+	bounds := autotune.BoundsFor(o.Pack, o.Window, o.MaxWindow, o.MaxStreams)
 	auto := o.Tuner
 	if auto == nil {
-		auto = autotune.New(autotune.DefaultBounds())
+		auto = autotune.New(bounds)
 	}
+	win := o.Window
+	if win <= 0 {
+		win = bounds.WindowMin
+	}
+	initFrame := clampInt((o.MinFrame+o.MaxFrame)/2, o.MinFrame, o.MaxFrame)
 	return &controller{
 		opt:     o,
 		batch:   o.StartBatch,
-		frame:   8 << 10,
-		delay:   300 * time.Microsecond,
+		frame:   initFrame,
+		delay:   o.MinDelay * 2,
+		window:  win,
 		mode:    ModeCalm,
 		history: newRing[Sample](o.History),
 		auto:    auto,
 		dec: autotune.Decision{
-			Batch: o.StartBatch,
-			Frame: 8 << 10,
-			Delay: 300 * time.Microsecond,
-			State: autotune.Warmup,
+			Batch:  o.StartBatch,
+			Frame:  initFrame,
+			Delay:  o.MinDelay * 2,
+			Window: win,
+			State:  autotune.Warmup,
 		},
 		shape: o.Shape,
 		pack:  o.Pack,
@@ -273,6 +281,17 @@ func (c *controller) report(s Sample) {
 	c.frame = clampInt(dec.Frame, c.opt.MinFrame, c.opt.MaxFrame)
 	if dec.Delay > 0 {
 		c.delay = clampDur(dec.Delay, c.opt.MinDelay, c.opt.MaxDelay)
+	}
+	if dec.Window > 0 {
+		lo := c.opt.Window
+		if lo <= 0 {
+			lo = 256 << 10
+		}
+		hi := c.opt.MaxWindow
+		if hi < lo {
+			hi = lo
+		}
+		c.window = clampInt(dec.Window, lo, hi)
 	}
 	c.mode = modeForState(dec.State)
 	c.stats.batch = c.batch

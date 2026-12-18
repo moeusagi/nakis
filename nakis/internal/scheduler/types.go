@@ -46,6 +46,9 @@ type Options struct {
 	Lull       time.Duration
 	Shape      []Range
 	Tuner      *autotune.Machine
+	Window     int
+	MaxWindow  int
+	MaxStreams int
 }
 
 func DefaultOptions() Options {

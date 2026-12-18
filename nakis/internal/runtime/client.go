@@ -384,7 +384,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		ctx:    ctx,
 		cancel: cancel,
 		pool:   newFurPool(cfg.MaxCarriers, cfg.MaxStreams),
-		tuner:  autotune.New(autotune.DefaultBounds()),
+		tuner:  autotune.New(autotune.BoundsFor(cfg.SendPack, cfg.Window, cfg.MaxWindow, cfg.MaxStreams)),
 		want:   poolLoDefault,
 		active: map[*sessionRef]struct{}{},
 		kick:   make(chan struct{}, 1),

@@ -61,6 +61,8 @@ func (p *Pacer) Stat() Stat {
 
 func (p *Pacer) Mode() Mode { return p.ctrl.snapshot().mode }
 
+func (p *Pacer) Window() int { return p.ctrl.snapshot().window }
+
 func (p *Pacer) Chunks(n int) []int {
 	if n <= 0 {
 		return nil

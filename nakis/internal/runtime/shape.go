@@ -33,18 +33,48 @@ const (
 	acquireTimeoutDefault   = 10 * time.Second
 )
 
-func buildMuxOptions(up bool, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Machine) nmux.Options {
+func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Machine) nmux.Options {
 	o := scheduler.DefaultOptions()
-	o.Tuner = tuner
-	if sendPack > 0 {
-		o.Pack = sendPack
-		if o.CeilBatch > sendPack {
-			o.CeilBatch = sendPack
+	base := sendPack
+	if base <= 0 {
+		if up {
+			base = 20 << 10
+		} else {
+			base = 32 << 10
 		}
 	}
+	base = clampInt(base, 1024, 65535)
+	floor := base / 8
+	if floor < 1024 {
+		floor = 1024
+	}
+	frameMax := base / 2
+	if frameMax < 1024 {
+		frameMax = 1024
+	}
+	if frameMax > 16<<10 {
+		frameMax = 16 << 10
+	}
+	frameMin := frameMax / 8
+	if frameMin < 512 {
+		frameMin = 512
+	}
+	if frameMin > 2048 {
+		frameMin = 2048
+	}
+	o.FloorBatch = floor
+	o.CeilBatch = base
+	o.StartBatch = clampInt(base*3/4, floor, base)
+	o.MinFrame = frameMin
+	o.MaxFrame = frameMax
+	o.Pack = base
 	if sendTail > 0 {
 		o.Tail = sendTail
 	}
+	o.Window = window
+	o.MaxWindow = maxWindow
+	o.MaxStreams = maxStreams
+	o.Tuner = tuner
 	if len(shapeUp) > 0 {
 		o.Shape = scheduler.ShapeFromPairs(shapeUp)
 	} else {
@@ -63,12 +93,22 @@ func buildMuxOptions(up bool, window, maxWindow, sendPack, sendTail int, shapeUp
 	}
 }
 
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 func clientMuxOptions(cfg config.ClientConfig, tuner *autotune.Machine) nmux.Options {
-	return buildMuxOptions(true, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
+	return buildMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
 func serverMuxOptions(cfg config.ServerConfig, tuner *autotune.Machine) nmux.Options {
-	return buildMuxOptions(false, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
+	return buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
 func dohLookup(r *doh.Resolver) func(context.Context, string) ([]net.IPAddr, error) {

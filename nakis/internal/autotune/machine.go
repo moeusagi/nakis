@@ -124,112 +124,132 @@ type target struct {
 	delay                time.Duration
 }
 
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 func (m *Machine) target(f Facts, s Sample) target {
 	b := m.bounds
 	rtt := f.RTT
 	if rtt <= 0 {
 		rtt = 50 * time.Millisecond
 	}
-	bdp := int(f.Goodput * rtt.Seconds())
-	if bdp < b.BatchMin {
-		bdp = b.BatchMin
-	}
-	if bdp > b.BatchMax {
-		bdp = b.BatchMax
-	}
-	batch := bdp
-	frame := b.FrameMin
-	if x := batch / 4; x > frame {
-		frame = x
-	}
-	if frame > b.FrameMax {
-		frame = b.FrameMax
-	}
-	delay := rtt/10 + f.RTTVar/6
-	if delay < b.DelayMin {
-		delay = b.DelayMin
-	}
-	if delay > b.DelayMax {
-		delay = b.DelayMax
-	}
-	window := bdp * 3
-	if window < b.WindowMin {
-		window = b.WindowMin
-	}
-	if window > b.WindowMax {
-		window = b.WindowMax
-	}
-	switch m.state {
-	case Blackout:
-		batch, frame, delay, window = b.BatchMin, b.FrameMin, b.DelayMin, b.WindowMin
-	case Probe:
-		batch = b.BatchMin
-		frame = b.FrameMin
-		delay = b.DelayMin
-	case Congested:
-		batch = max(b.BatchMin, batch/2)
-		frame = max(b.FrameMin, frame/2)
-		delay = b.DelayMin
-	case Lossy:
-		batch = max(b.BatchMin, batch*2/3)
-		frame = max(b.FrameMin, frame*2/3)
-		delay = b.DelayMin
-	case Burst:
-		batch = min(b.BatchMax, batch*3/2)
-		frame = b.FrameMax
-		delay = b.DelayMin
-	case Calm:
-		batch = max(b.BatchMin, min(batch, b.BatchMin*3/2))
-		frame = b.FrameMin
-		delay = b.DelayMin * 2
-	case Recover:
-		batch = max(b.BatchMin, min(b.BatchMax, (b.BatchMin+batch)/2))
-		frame = min(b.FrameMax, b.FrameMin*2)
-		delay = b.DelayMin * 2
-	case Stream:
-		if f.Stall > 0.08 {
-			batch = max(b.BatchMin, batch*3/4)
-			delay = b.DelayMin
+	c := 0.0
+	if rtt > 0 {
+		qr := float64(f.Queue) / float64(rtt)
+		if qr > 0.35 {
+			c = max(c, clampFloat((qr-0.35)/1.15, 0, 1))
 		}
-	case Warmup:
-		batch = clampInt((b.BatchMin+b.BatchMax)/2, b.BatchMin, b.BatchMax)
-		frame = clampInt((b.FrameMin+b.FrameMax)/2, b.FrameMin, b.FrameMax)
-		delay = b.DelayMin * 2
 	}
-	if batch < b.BatchMin {
-		batch = b.BatchMin
+	if f.Stall > 0.05 {
+		c = max(c, clampFloat((f.Stall-0.05)/0.35, 0, 1))
 	}
-	if batch > b.BatchMax {
-		batch = b.BatchMax
+	if f.Timeout > 0 {
+		c = max(c, clampFloat(f.Timeout*1.8, 0, 1))
 	}
-	if frame < b.FrameMin {
+	if f.Failures > 0 {
+		c = max(c, 0.75)
+	}
+	baseMax := float64(b.BatchMax)
+	baseMin := float64(b.BatchMin)
+	qFill := clampFloat(float64(s.QueueBytes)/baseMax, 0, 1)
+	bdp := f.Goodput * rtt.Seconds()
+	bdpFill := clampFloat(bdp/baseMax, 0, 1)
+	demand := max(qFill, bdpFill)
+	small := f.Small
+	if s.Small > 0 {
+		small = 1
+	}
+	interactive := small > 0.45 || s.Small > 0
+	if interactive {
+		demand *= 0.35
+	}
+	ratio := clampFloat(0.12+demand*(1-0.7*c), 0, 1)
+	if c < 0.08 && s.QueueBytes >= int(baseMax*0.75) {
+		ratio = 1
+	}
+	if c > 0.55 {
+		ratio *= 1 - (c-0.55)/0.45*0.8
+	}
+	if f.Failures > 0 || f.Timeout > 0.25 {
+		ratio = 0
+	}
+	batch := int(baseMin + (baseMax-baseMin)*ratio)
+	streamLimit := b.StreamMax
+	if streamLimit < 1 {
+		streamLimit = 1
+	}
+	streams := s.Streams
+	if streams < 1 {
+		streams = 1
+	}
+	if streams > streamLimit {
+		streams = streamLimit
+	}
+	frameSpan := float64(b.FrameMax - b.FrameMin)
+	frameRatio := clampFloat(float64(batch)/baseMax/clampFloat(float64(streams)/4, 1, 8), 0, 1)
+	frame := b.FrameMin + int(frameSpan*frameRatio)
+	if interactive && streams > 1 && frame > b.FrameMin*2 {
+		frame = b.FrameMin * 2
+	}
+	if c > 0.5 {
 		frame = b.FrameMin
 	}
-	if frame > b.FrameMax {
-		frame = b.FrameMax
+	delayBase := float64(rtt)/10 + float64(f.RTTVar)/6
+	if f.Goodput > 0 {
+		batchDelay := float64(batch) / f.Goodput * 0.15 * float64(time.Second)
+		if batchDelay < delayBase {
+			delayBase = batchDelay
+		}
 	}
-	if delay < b.DelayMin {
-		delay = b.DelayMin
+	delayF := delayBase * (1 - 0.85*c)
+	if c > 0.6 || f.Failures > 0 || f.Timeout > 0.25 {
+		delayF = float64(b.DelayMin)
 	}
-	if delay > b.DelayMax {
-		delay = b.DelayMax
+	delay := clampDur(time.Duration(delayF), b.DelayMin, b.DelayMax)
+	winSpan := float64(b.WindowMax - b.WindowMin)
+	winRatio := 0.0
+	if winSpan > 0 {
+		winNeed := bdp*1.2 - float64(b.WindowMin)
+		if winNeed > 0 {
+			winRatio = clampFloat(winNeed/winSpan, 0, 1)
+		}
 	}
-	return target{batch, frame, window, delay}
+	winRatio *= 1 - 0.75*c
+	if f.Failures > 0 || f.Timeout > 0.25 {
+		winRatio = 0
+	}
+	win := b.WindowMin + int(winSpan*winRatio)
+	if win < b.WindowMin {
+		win = b.WindowMin
+	}
+	if win > b.WindowMax {
+		win = b.WindowMax
+	}
+	return target{batch: batch, frame: frame, window: win, delay: delay}
 }
 
 func (m *Machine) blend(t target) {
 	num, den := 1, 2
-	switch m.state {
-	case Burst, Stream, Recover:
-		num, den = 2, 3
-	case Congested, Lossy:
+	shrinking := t.batch < m.batch || t.frame < m.frame || t.delay < m.delay || t.window < m.window
+	switch {
+	case shrinking:
 		num, den = 3, 4
-	case Probe, Blackout:
+	case m.state == Probe || m.state == Blackout:
 		num, den = 1, 1
-	case Calm:
+	case m.state == Burst || m.state == Stream || m.state == Recover:
+		num, den = 2, 3
+	case m.state == Calm:
 		num, den = 1, 3
-	case Warmup:
-		num, den = 1, 2
+	}
+	if m.state == Probe || m.state == Blackout {
+		num, den = 1, 1
 	}
 	m.batch = blendFrac(m.batch, t.batch, num, den)
 	m.frame = blendFrac(m.frame, t.frame, num, den)
@@ -313,4 +333,14 @@ func (m *Machine) Recovery() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.state == Recover || m.state == Probe
+}
+
+func clampDur(v, lo, hi time.Duration) time.Duration {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }

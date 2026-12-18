@@ -79,6 +79,7 @@ type Session struct {
 	halfClose     time.Duration
 	initialWindow int
 	maxWindow     int
+	windowHint    atomic.Int64
 	writeTimeout  time.Duration
 	budget        func(int64) bool
 	draining      atomic.Bool
@@ -119,6 +120,7 @@ func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Sessio
 		writeTimeout:  defaultDur(o.WriteTimeout, writeTimeout),
 		budget:        o.Budget,
 	}
+	s.windowHint.Store(int64(s.initialWindow))
 	if s.maxWindow < s.initialWindow {
 		s.maxWindow = s.initialWindow
 	}
@@ -314,6 +316,13 @@ func appendFrame(b []byte, typ byte, id uint32, p, q []byte) []byte {
 	return append(append(b, p...), q...)
 }
 
+func (s *Session) report(smp scheduler.Sample) {
+	s.agg.Report(smp)
+	if w := s.agg.Window(); w > 0 {
+		s.windowHint.Store(int64(w))
+	}
+}
+
 func (s *Session) scan() (queued, streams, small int) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -464,7 +473,7 @@ func (s *Session) writeLoop() {
 					continue
 				}
 				if err := s.writeChunk(buf[off : off+n]); err != nil {
-					s.agg.Report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
+					s.report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
 					s.fail(err)
 					return
 				}
@@ -475,14 +484,14 @@ func (s *Session) writeLoop() {
 				if bi < len(bounds) && bounds[bi] == off {
 					if u := s.drainUrgent(); len(u) > 0 {
 						if err := s.writeChunk(u); err != nil {
-							s.agg.Report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
+							s.report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
 							s.fail(err)
 							return
 						}
 					}
 				}
 			}
-			s.agg.Report(scheduler.Sample{Bytes: len(buf), Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: true})
+			s.report(scheduler.Sample{Bytes: len(buf), Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: true})
 			if len(buf) == 0 {
 				break
 			}
@@ -682,7 +691,7 @@ func (s *Session) keepalive() {
 func (s *Session) check(now int64) {
 	recv, pinged := s.lastRecv.Load(), s.pinged.Load()
 	if pinged > recv && now-pinged > int64(s.pongTimeout) && s.lastRecv.Load() == recv {
-		s.agg.Report(scheduler.Sample{RTT: time.Duration(s.rtt.Load()), Streams: s.NumStreams(), At: time.Now(), Success: false})
+		s.report(scheduler.Sample{RTT: time.Duration(s.rtt.Load()), Streams: s.NumStreams(), At: time.Now(), Success: false})
 		s.fail(errSilent)
 		return
 	}

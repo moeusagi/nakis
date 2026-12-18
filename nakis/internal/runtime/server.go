@@ -69,7 +69,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	}
 	l.doh = doh.NewWithSystemFallback(cfg.DoH)
 	l.names = resolver.NewNames(5*time.Second, dohLookup(l.doh))
-	l.tuner = autotune.New(autotune.DefaultBounds())
+	l.tuner = autotune.New(autotune.BoundsFor(cfg.SendPack, cfg.Window, cfg.MaxWindow, cfg.MaxStreams))
 	l.muxOpts = serverMuxOptions(cfg, l.tuner)
 	l.muxOpts.Budget = l.chargeMem
 	for _, addr := range cfg.DoH {

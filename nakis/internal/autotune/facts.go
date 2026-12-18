@@ -46,9 +46,15 @@ func (e *Estimator) Observe(s Sample) Facts {
 	if ref <= 0 {
 		ref = 50 * time.Millisecond
 	}
+	if s.Success && s.Bytes > 0 && s.Took > 0 {
+		e.goodput = fEWMA(e.goodput, float64(s.Bytes)/s.Took.Seconds(), 4)
+	}
 	q := 0
 	if s.QueueBytes > 0 {
 		rate := e.goodput
+		if s.Success && s.Bytes > 0 && s.Took > 0 {
+			rate = float64(s.Bytes) / s.Took.Seconds()
+		}
 		if rate < 1 {
 			rate = 64 << 10
 		}
@@ -67,9 +73,6 @@ func (e *Estimator) Observe(s Sample) Facts {
 		sm = 1
 	}
 	e.small = fEWMA(e.small, sm, 16)
-	if s.Bytes > 0 && s.Took > 0 {
-		e.goodput = fEWMA(e.goodput, float64(s.Bytes)/s.Took.Seconds(), 4)
-	}
 	t := 0.0
 	if s.Success {
 		e.success++
