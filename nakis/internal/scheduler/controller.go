@@ -197,17 +197,25 @@ func (c *controller) delayFor(in Input) time.Duration {
 	if in.Urgent > 0 {
 		return 0
 	}
-	base := c.opt.MinDelay
-	if c.rtt > 0 {
-		base = c.rtt / 12
-	} else {
-		base = c.delay
+	base := c.delay
+	if base <= 0 {
+		base = c.opt.MinDelay
+	}
+	if c.rtt > 0 && c.queue > 0 {
+		switch {
+		case c.queue > c.rtt:
+			return 0
+		case c.queue > c.rtt*3/4:
+			base /= 4
+		case c.queue > c.rtt/2:
+			base /= 2
+		}
+	}
+	if c.stall > 0.15 {
+		base /= 2
 	}
 	if in.Streams >= 8 {
 		base = base * 3 / 4
-	}
-	if c.queue > 0 && c.rtt > 0 && c.queue > c.rtt {
-		base = 0
 	}
 	return clampDur(base, c.opt.MinDelay, c.opt.MaxDelay)
 }
@@ -257,14 +265,14 @@ func (c *controller) report(s Sample) {
 	}
 	c.stats.flushes++
 	dec := c.auto.Observe(autotune.Sample{
-		RTT: s.RTT, QueueBytes: s.Queued, Streams: s.Streams,
+		RTT: s.RTT, QueueBytes: s.Queued, Streams: s.Streams, Small: s.Small, Urgent: s.Urgent,
 		Bytes: s.Bytes, Took: s.Took, Success: s.Success, Now: s.At,
 	})
 	c.dec = dec
-	c.batch = clampInt((c.batch+dec.Batch)/2, c.opt.FloorBatch, c.opt.CeilBatch)
-	c.frame = clampInt((c.frame+dec.Frame)/2, c.opt.MinFrame, c.opt.MaxFrame)
+	c.batch = clampInt(dec.Batch, c.opt.FloorBatch, c.opt.CeilBatch)
+	c.frame = clampInt(dec.Frame, c.opt.MinFrame, c.opt.MaxFrame)
 	if dec.Delay > 0 {
-		c.delay = durationEWMA(c.delay, dec.Delay, 4)
+		c.delay = clampDur(dec.Delay, c.opt.MinDelay, c.opt.MaxDelay)
 	}
 	c.mode = modeForState(dec.State)
 	c.stats.batch = c.batch

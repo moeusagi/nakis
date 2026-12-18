@@ -47,6 +47,7 @@ type Sample struct {
 	Carriers   int
 	Idle       int
 	Urgent     int
+	Small      int
 	Bytes      int
 	Took       time.Duration
 	Success    bool

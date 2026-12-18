@@ -37,8 +37,8 @@ func New(b Bounds) *Machine {
 		bounds: b,
 		state:  Warmup,
 		since:  time.Now(),
-		batch:  b.BatchMin * 2,
-		frame:  b.FrameMin * 2,
+		batch:  clampInt((b.BatchMin+b.BatchMax)/2, b.BatchMin, b.BatchMax),
+		frame:  clampInt((b.FrameMin+b.FrameMax)/2, b.FrameMin, b.FrameMax),
 		delay:  b.DelayMin * 2,
 		window: b.WindowMin * 2,
 	}
@@ -67,11 +67,17 @@ func (m *Machine) maybeSwitch(f Facts, s Sample) {
 		return
 	}
 	m.hold++
-	if m.state == Blackout || m.state == Lossy || m.state == Congested {
-		if m.hold < 1 {
-			return
-		}
-	} else if m.hold < 2 && now.Sub(m.since) < time.Second {
+	minHold := 1
+	minAge := 50 * time.Millisecond
+	switch want {
+	case Blackout, Probe, Congested, Lossy:
+		minHold, minAge = 1, 0
+	case Recover, Stream:
+		minHold, minAge = 1, 20*time.Millisecond
+	case Burst, Calm, Warmup:
+		minHold, minAge = 2, 120*time.Millisecond
+	}
+	if m.hold < time.Duration(minHold) || (minAge > 0 && now.Sub(m.since) < minAge) {
 		return
 	}
 	m.events = append(m.events, Event{At: now, From: m.state, To: want, Reason: reason})
@@ -85,26 +91,26 @@ func (m *Machine) maybeSwitch(f Facts, s Sample) {
 }
 
 func (m *Machine) pick(f Facts, s Sample) (State, string) {
-	if m.state == Probe && f.Timeout < 0.1 && f.Stall < 0.1 {
+	if m.state == Probe && f.Timeout < 0.12 && f.Stall < 0.12 {
 		return Recover, "recovering"
 	}
-	if m.state == Recover && f.Timeout < 0.05 && f.Stall < 0.1 && f.Goodput > 0 {
+	if m.state == Recover && f.Timeout < 0.03 && f.Stall < 0.10 && f.Goodput > 0 {
 		return Stream, "recovered"
 	}
 	switch {
-	case f.Failures >= 4 || f.Timeout > 0.75:
+	case f.Failures >= 2 || f.Timeout > 0.55:
 		return Blackout, "link unreachable"
-	case f.Timeout > 0.25 || f.Failures >= 2:
+	case f.Failures >= 1 || f.Timeout > 0.15:
 		return Probe, "loss detected"
-	case f.Stall > 0.30 || (f.RTT > 0 && f.Queue > f.RTT*2):
+	case f.Stall > 0.22 || (f.RTT > 0 && f.Queue > f.RTT*3/2):
 		return Congested, "queue or write stall"
-	case f.RTTShort > 0 && f.RTTShort > f.RTTMin*3/2+50*time.Millisecond:
+	case f.RTTShort > 0 && f.RTTShort > f.RTTMin*3/2+35*time.Millisecond:
 		return Lossy, "rtt spike"
-	case f.RTT > 0 && f.Queue > f.RTT:
+	case f.RTT > 0 && f.Queue > f.RTT*3/4:
 		return Congested, "queue building"
-	case f.Goodput > 48<<10 && s.QueueBytes >= m.batch*3/4 && f.Stall < 0.08:
+	case f.Goodput > 36<<10 && s.QueueBytes >= m.batch/2 && f.Stall < 0.10:
 		return Burst, "full batches"
-	case f.Small > 0.55 && s.Streams <= 3:
+	case (f.Small > 0.45 || s.Small > 0) && s.Streams <= 3:
 		return Calm, "interactive traffic"
 	case f.Goodput > 0:
 		return Stream, "steady transfer"
@@ -132,11 +138,14 @@ func (m *Machine) target(f Facts, s Sample) target {
 		bdp = b.BatchMax
 	}
 	batch := bdp
-	frame := b.FrameMin + batch/8
+	frame := b.FrameMin
+	if x := batch / 4; x > frame {
+		frame = x
+	}
 	if frame > b.FrameMax {
 		frame = b.FrameMax
 	}
-	delay := rtt/12 + f.RTTVar/8
+	delay := rtt/10 + f.RTTVar/6
 	if delay < b.DelayMin {
 		delay = b.DelayMin
 	}
@@ -154,26 +163,37 @@ func (m *Machine) target(f Facts, s Sample) target {
 	case Blackout:
 		batch, frame, delay, window = b.BatchMin, b.FrameMin, b.DelayMin, b.WindowMin
 	case Probe:
-		batch = (b.BatchMin + batch) / 2
+		batch = b.BatchMin
 		frame = b.FrameMin
 		delay = b.DelayMin
 	case Congested:
-		batch = batch * 2 / 3
-		frame = frame * 2 / 3
-		delay = delay / 2
+		batch = max(b.BatchMin, batch/2)
+		frame = max(b.FrameMin, frame/2)
+		delay = b.DelayMin
 	case Lossy:
-		batch = batch * 3 / 4
+		batch = max(b.BatchMin, batch*2/3)
+		frame = max(b.FrameMin, frame*2/3)
 		delay = b.DelayMin
 	case Burst:
-		batch = bdp
+		batch = min(b.BatchMax, batch*3/2)
 		frame = b.FrameMax
+		delay = b.DelayMin
 	case Calm:
-		batch = b.BatchMin
+		batch = max(b.BatchMin, min(batch, b.BatchMin*3/2))
 		frame = b.FrameMin
 		delay = b.DelayMin * 2
+	case Recover:
+		batch = max(b.BatchMin, min(b.BatchMax, (b.BatchMin+batch)/2))
+		frame = min(b.FrameMax, b.FrameMin*2)
+		delay = b.DelayMin * 2
+	case Stream:
+		if f.Stall > 0.08 {
+			batch = max(b.BatchMin, batch*3/4)
+			delay = b.DelayMin
+		}
 	case Warmup:
-		batch = b.BatchMin * 2
-		frame = b.FrameMin * 2
+		batch = clampInt((b.BatchMin+b.BatchMax)/2, b.BatchMin, b.BatchMax)
+		frame = clampInt((b.FrameMin+b.FrameMax)/2, b.FrameMin, b.FrameMax)
 		delay = b.DelayMin * 2
 	}
 	if batch < b.BatchMin {
@@ -198,17 +218,30 @@ func (m *Machine) target(f Facts, s Sample) target {
 }
 
 func (m *Machine) blend(t target) {
-	m.batch = blendInt(m.batch, t.batch, 4)
-	m.frame = blendInt(m.frame, t.frame, 4)
-	m.window = blendInt(m.window, t.window, 8)
-	m.delay = time.Duration(blendInt64(int64(m.delay), int64(t.delay), 4))
+	num, den := 1, 2
+	switch m.state {
+	case Burst, Stream, Recover:
+		num, den = 2, 3
+	case Congested, Lossy:
+		num, den = 3, 4
+	case Probe, Blackout:
+		num, den = 1, 1
+	case Calm:
+		num, den = 1, 3
+	case Warmup:
+		num, den = 1, 2
+	}
+	m.batch = blendFrac(m.batch, t.batch, num, den)
+	m.frame = blendFrac(m.frame, t.frame, num, den)
+	m.window = blendFrac(m.window, t.window, 1, 2)
+	m.delay = time.Duration(blendFrac64(int64(m.delay), int64(t.delay), num, den))
 }
 
-func blendInt(old, cur, n int) int {
+func blendFrac(old, cur, num, den int) int {
 	if old == 0 {
 		return cur
 	}
-	d := (cur - old) / n
+	d := int(int64(cur-old) * int64(num) / int64(den))
 	if d == 0 {
 		if cur > old {
 			d = 1
@@ -219,11 +252,11 @@ func blendInt(old, cur, n int) int {
 	return old + d
 }
 
-func blendInt64(old, cur int64, n int) int64 {
+func blendFrac64(old, cur int64, num, den int) int64 {
 	if old == 0 {
 		return cur
 	}
-	d := (cur - old) / int64(n)
+	d := (cur - old) * int64(num) / int64(den)
 	if d == 0 {
 		if cur > old {
 			d = 1
@@ -232,6 +265,16 @@ func blendInt64(old, cur int64, n int) int64 {
 		}
 	}
 	return old + d
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func (m *Machine) snapshot() Decision {
@@ -241,7 +284,7 @@ func (m *Machine) snapshot() Decision {
 	}
 	return Decision{
 		Batch: m.batch, Frame: m.frame, Delay: m.delay, Window: m.window,
-		State: m.state, Reason: reason, Confidence: 0.5,
+		State: m.state, Reason: reason, Confidence: 0.8,
 		Hold: time.Since(m.since), Probe: m.state == Probe || m.state == Blackout,
 	}
 }
