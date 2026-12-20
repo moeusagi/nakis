@@ -59,7 +59,7 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	if w < safeInitialCredit {
 		w = safeInitialCredit
 	}
-	return &Stream{
+	st := &Stream{
 		sess: s, id: id, kind: kind, addr: addr,
 		// The peer may send up to safeInitialCredit before our explicit
 		// WINDOW advertisement arrives; advertising w-safeInitialCredit
@@ -67,6 +67,10 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 		window: w, credit: safeInitialCredit, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
 	}
+	if s.packet {
+		st.noCoalesce.Store(true)
+	}
+	return st
 }
 
 func (st *Stream) announceWindow() error {
@@ -81,7 +85,12 @@ func (st *Stream) announceWindow() error {
 
 // SetNoCoalesce isolates this stream's DATA frames from batching and from
 // scheduler coalescing. It must be set before the first Write on the stream.
-func (st *Stream) SetNoCoalesce(v bool) { st.noCoalesce.Store(v) }
+func (st *Stream) SetNoCoalesce(v bool) {
+	if st.sess.packet {
+		v = true
+	}
+	st.noCoalesce.Store(v)
+}
 
 func (st *Stream) Kind() byte   { return st.kind }
 func (st *Stream) Addr() []byte { return st.addr }

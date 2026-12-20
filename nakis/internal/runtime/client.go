@@ -23,6 +23,7 @@ import (
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/doh"
 	"github.com/n-yarvex/nakis/internal/nmux"
+	"github.com/n-yarvex/nakis/internal/nudp"
 	"github.com/n-yarvex/nakis/internal/protocol"
 	"github.com/n-yarvex/nakis/internal/resolver"
 	"github.com/n-yarvex/nakis/internal/secure"
@@ -382,13 +383,24 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	tlsCfg, err := secure.TLSClientConfig(secure.ClientOptions{
-		ServerName: cfg.SNI,
-		Pins:       cfg.TLSPins,
-		ECHConfig:  cfg.ECHConfig,
-	})
-	if err != nil {
-		return nil, err
+	isNudp := cfg.Transport == "nudp"
+	var tlsCfg *tls.Config
+	var nuKey nudp.Key
+	if isNudp {
+		nuKey, err = nudp.ParseKey(cfg.NUDPKey)
+		if err != nil {
+			return nil, err
+		}
+		cfg.MaxCarriers = 1
+	} else {
+		tlsCfg, err = secure.TLSClientConfig(secure.ClientOptions{
+			ServerName: cfg.SNI,
+			Pins:       cfg.TLSPins,
+			ECHConfig:  cfg.ECHConfig,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	k := &Kitten{
@@ -416,6 +428,9 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	k.scout = &scout{
 		id:        id,
 		tlsCfg:    tlsCfg,
+		nudp:      isNudp,
+		nudpKey:   nuKey,
+		nudpSplit: cfg.NUDPSplit,
 		handshake: handshakeTimeoutDefault,
 		step:      raceStep,
 		dns:       resolver.NewNames(5*time.Second, dohLookup(doh.New(cfg.DoH))),
@@ -440,7 +455,7 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 		}
 		k.scout.servers = append(k.scout.servers, hostPort{host, port})
 	}
-	logger.Info("にゃ～クライアントの準備ができたよ", "server", cfg.Server, "ech", cfg.ECHConfig != "", "pinned", len(cfg.TLSPins) > 0)
+	logger.Info("にゃ～クライアントの準備ができたよ", "server", cfg.Server, "transport", cfg.Transport, "ech", cfg.ECHConfig != "", "pinned", len(cfg.TLSPins) > 0)
 	return k, nil
 }
 
@@ -957,6 +972,9 @@ type scout struct {
 	dialer    net.Dialer
 	id        []byte
 	tlsCfg    *tls.Config
+	nudp      bool
+	nudpKey   nudp.Key
+	nudpSplit bool
 	handshake time.Duration
 	step      time.Duration
 	dns       *resolver.NameCache
@@ -1090,6 +1108,17 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 }
 func (s *scout) dialTo(ctx context.Context, addr string) (*carrier, error) {
 	start := time.Now()
+	if s.nudp {
+		c, err := s.dialNudp(ctx, addr)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.grade(addr, 0, false)
+			}
+			return nil, err
+		}
+		s.grade(addr, time.Since(start), true)
+		return c, nil
+	}
 	raw, err := s.dialer.DialContext(ctx, "tcp", addr)
 	if err == nil {
 		tuneConn(raw)

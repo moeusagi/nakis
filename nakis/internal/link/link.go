@@ -28,7 +28,7 @@ type Node struct {
 	Config config.ClientConfig
 }
 
-var linkKeys = []string{"v", "sni", "pin", "ech", "alt"}
+var linkKeys = []string{"v", "transport", "nudp_key", "nudp_split", "sni", "pin", "ech", "alt"}
 
 func escapeValue(s string) string {
 	s = url.QueryEscape(s)
@@ -46,13 +46,17 @@ func decodeB64(s string) ([]byte, error) {
 }
 
 func FormatLink(c config.ClientConfig, name string) (string, error) {
+	if err := c.Tidy(); err != nil {
+		return "", err
+	}
 	list, err := config.NormServers(c.Server)
 	if err != nil {
 		return "", err
 	}
 	servers := strings.Split(list, ",")
+	nudpTransport := c.Transport == "nudp"
 	sni := ""
-	if c.SNI != "" {
+	if !nudpTransport && c.SNI != "" {
 		if sni, err = config.NormHost(c.SNI); err != nil {
 			return "", fmt.Errorf("sni: %w", err)
 		}
@@ -62,10 +66,17 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 		return "", fmt.Errorf("uuid: %w", err)
 	}
 	q := map[string]string{}
+	if nudpTransport {
+		q["transport"] = "nudp"
+		q["nudp_key"] = c.NUDPKey
+		if c.NUDPSplit {
+			q["nudp_split"] = "1"
+		}
+	}
 	if sni != "" {
 		q["sni"] = sni
 	}
-	if len(c.TLSPins) > 0 {
+	if !nudpTransport && len(c.TLSPins) > 0 {
 		pins := make([]string, len(c.TLSPins))
 		for i, p := range c.TLSPins {
 			if pins[i], err = secure.NormalizePin(p); err != nil {
@@ -74,7 +85,7 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 		}
 		q["pin"] = strings.Join(pins, ",")
 	}
-	if c.ECHConfig != "" {
+	if !nudpTransport && c.ECHConfig != "" {
 		raw, err := base64.StdEncoding.DecodeString(c.ECHConfig)
 		if err != nil {
 			return "", fmt.Errorf("ech_config: %w", err)
@@ -141,7 +152,7 @@ func ParseLink(s string) (Node, error) {
 	if err != nil {
 		return n, fmt.Errorf("bad query: %w", err)
 	}
-	allowed := map[string]bool{"v": true, "sni": true, "pin": true, "ech": true, "alt": true}
+	allowed := map[string]bool{"v": true, "transport": true, "nudp_key": true, "nudp_split": true, "sni": true, "pin": true, "ech": true, "alt": true}
 	for k, vals := range q {
 		if !allowed[k] {
 			return n, fmt.Errorf("unknown link parameter %q", k)
@@ -177,6 +188,29 @@ func ParseLink(s string) (Node, error) {
 	}
 	if c.Server, err = config.NormServers(c.Server); err != nil {
 		return n, err
+	}
+	if v := q.Get("transport"); v != "" {
+		switch v {
+		case "tcp":
+			c.Transport = "tcp"
+		case "nudp":
+			c.Transport = "nudp"
+		default:
+			return n, fmt.Errorf("transport: want tcp or nudp, got %q", v)
+		}
+	}
+	if v := q.Get("nudp_key"); v != "" {
+		c.NUDPKey = v
+	}
+	if v := q.Get("nudp_split"); v != "" {
+		switch v {
+		case "1", "true":
+			c.NUDPSplit = true
+		case "0", "false":
+			c.NUDPSplit = false
+		default:
+			return n, errors.New("nudp_split must be 1 or 0")
+		}
 	}
 	if v := q.Get("sni"); v != "" {
 		if c.SNI, err = config.NormHost(v); err != nil {
@@ -252,6 +286,11 @@ func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.C
 		}
 	}
 	c.Server = net.JoinHostPort(host, strconv.Itoa(port))
+	if s.Transport == "nudp" {
+		c.Transport = "nudp"
+		c.NUDPKey = s.NUDPKey
+		return c, c.Tidy()
+	}
 	c.SNI = sni
 	if s.TLSCert != "" {
 		data, err := os.ReadFile(s.TLSCert)

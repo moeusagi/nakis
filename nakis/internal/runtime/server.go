@@ -43,6 +43,7 @@ type Lair struct {
 	logger    *slog.Logger
 	doh       *doh.Resolver
 	tlsCfg    *tls.Config
+	nudp      *nudpState
 	tuner     *autotune.Machine
 	muxOpts   nmux.Options
 
@@ -62,9 +63,16 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 		logger = slog.Default()
 	}
 	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, maxConnsDefault), hsSlots: make(chan struct{}, handshakeSlotLimit), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Session]struct{}{}}
-	l.tlsCfg, err = secure.TLSServerConfig(secure.ServerOptions{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
-	if err != nil {
-		return nil, err
+	if cfg.Transport == "nudp" {
+		l.nudp, err = newNudpState(cfg, id)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		l.tlsCfg, err = secure.TLSServerConfig(secure.ServerOptions{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
+		if err != nil {
+			return nil, err
+		}
 	}
 	l.doh = doh.NewWithSystemFallback(cfg.DoH)
 	l.names = resolver.NewNames(5*time.Second, dohLookup(l.doh))
@@ -74,7 +82,7 @@ func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
 	for _, addr := range cfg.DoH {
 		logger.Info("行き先を調べる DNS のお手伝いさんが来たよ", "server", addr)
 	}
-	logger.Info("にゃんこ屋さんのサーバー、準備OKだよ", "listen", cfg.Listen, "ech_keys", len(cfg.ECHKeys), "doh", len(cfg.DoH))
+	logger.Info("にゃんこ屋さんのサーバー、準備OKだよ", "listen", cfg.Listen, "transport", cfg.Transport, "ech_keys", len(cfg.ECHKeys), "doh", len(cfg.DoH))
 	return l, nil
 }
 
@@ -239,12 +247,18 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		return
 	}
 	released := false
-	defer func() {
+	release := func() {
 		if !released {
+			released = true
 			<-l.hsSlots
 		}
-	}()
+	}
+	defer release()
 	tuneConn(raw)
+	if l.nudp != nil {
+		l.handleNudp(ctx, raw, mark, release)
+		return
+	}
 	tc, br, bind, ok := l.welcome(ctx, raw)
 	if !ok {
 		l.logger.Debug("TLS の握爪が合わなかった、クライアントが迷子かも", "remote", raw.RemoteAddr().String())
@@ -267,16 +281,23 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	if _, err := tc.Write([]byte{protocol.AuthVersion, 0}); err != nil {
 		return
 	}
-	released = true
-	<-l.hsSlots
+	release()
 	_ = tc.SetReadDeadline(time.Time{})
 	ac := &authConn{Conn: tc, r: br}
 	sess := nmux.ServerWith(ac, l.muxOpts)
 	defer sess.Close()
+	l.serveSession(ctx, sess, mark)
+}
+
+func (l *Lair) serveSession(ctx context.Context, sess *nmux.Session, marks ...*connMark) {
 	l.mu.Lock()
 	l.sessions[sess] = struct{}{}
 	l.mu.Unlock()
-	defer func() { l.mu.Lock(); delete(l.sessions, sess); l.mu.Unlock() }()
+	defer func() {
+		l.mu.Lock()
+		delete(l.sessions, sess)
+		l.mu.Unlock()
+	}()
 	var open atomic.Int32
 	for {
 		st, err := sess.Accept()
@@ -295,13 +316,21 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 			_ = st.Abort()
 			continue
 		}
-		mark.busy.Add(1)
+		for _, m := range marks {
+			if m != nil {
+				m.busy.Add(1)
+			}
+		}
 		l.mu.Unlock()
 		go func(st *nmux.Stream) {
 			defer func() {
 				open.Add(-1)
 				l.mu.Lock()
-				mark.busy.Add(-1)
+				for _, m := range marks {
+					if m != nil {
+						m.busy.Add(-1)
+					}
+				}
 				l.mu.Unlock()
 				if r := recover(); r != nil {
 					l.logger.Error("小さなストリームがちょっと暴れたけど（ぎゅっと抱きしめたよ）", "err", r)

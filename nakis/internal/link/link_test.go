@@ -160,3 +160,87 @@ func TestLinkFromServerRejectsBadCert(t *testing.T) {
 		t.Fatal("bad PEM accepted")
 	}
 }
+
+func linkNudpKey() string {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i + 1)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func TestFormatParseNudpRoundtrip(t *testing.T) {
+	c := config.DefaultClient()
+	c.UUID = linkUUID
+	c.Server = "1.2.3.4:443,5.6.7.8:8443"
+	c.Transport = "nudp"
+	c.NUDPKey = linkNudpKey()
+	c.NUDPSplit = true
+
+	s, err := FormatLink(c, "nudp node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(s, "sni=") || strings.Contains(s, "pin=") || strings.Contains(s, "ech=") {
+		t.Fatalf("NUDP link leaked TLS fields: %q", s)
+	}
+	if !strings.Contains(s, "transport=nudp") || !strings.Contains(s, "nudp_split=1") {
+		t.Fatalf("NUDP link missing parameters: %q", s)
+	}
+	n, err := ParseLink(s)
+	if err != nil {
+		t.Fatalf("ParseLink(%q): %v", s, err)
+	}
+	got := n.Config
+	if n.Name != "nudp node" || got.Transport != "nudp" || !got.NUDPSplit || got.NUDPKey != c.NUDPKey {
+		t.Fatalf("parsed NUDP config = %+v", got)
+	}
+	if got.Server != c.Server || got.SNI != "" || len(got.TLSPins) != 0 || got.ECHConfig != "" {
+		t.Fatalf("NUDP link transport fields = %+v", got)
+	}
+}
+
+func TestParseNudpValidation(t *testing.T) {
+	base := "nakis://" + linkUUID + "@1.2.3.4:443?v=3"
+	key := "&nudp_key=" + linkNudpKey()
+	cases := []struct {
+		name string
+		link string
+	}{
+		{"nudp-without-key", base + "&transport=nudp"},
+		{"nudp-empty-key", base + "&transport=nudp&nudp_key="},
+		{"nudp-bad-key", base + "&transport=nudp&nudp_key=!!!"},
+		{"nudp-bad-split", base + "&transport=nudp" + key + "&nudp_split=maybe"},
+		{"nudp-with-sni", base + "&transport=nudp" + key + "&sni=example.com"},
+		{"nudp-with-pin", base + "&transport=nudp" + key + "&pin=" + strings.Repeat("ab", 32)},
+		{"nudp-with-ech", base + "&transport=nudp" + key + "&ech=AQIDBA"},
+		{"tcp-with-nudp-key", base + "&sni=example.com" + key},
+		{"tcp-with-nudp-split", base + "&sni=example.com&nudp_split=1"},
+		{"bad-transport", base + "&sni=example.com&transport=quic"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseLink(tc.link); err == nil {
+				t.Fatalf("ParseLink accepted %q", tc.link)
+			}
+		})
+	}
+}
+
+func TestLinkFromServerNudp(t *testing.T) {
+	s := config.DefaultServer()
+	s.UUID = linkUUID
+	s.Listen = "0.0.0.0:9443"
+	s.Transport = "nudp"
+	s.NUDPKey = linkNudpKey()
+	c, err := LinkFromServer(s, "vpn.example.com", "ignored.example.com", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Server != "vpn.example.com:9443" || c.Transport != "nudp" || c.NUDPKey != s.NUDPKey {
+		t.Fatalf("client config = %+v", c)
+	}
+	if c.SNI != "" || len(c.TLSPins) != 0 || c.ECHConfig != "" {
+		t.Fatalf("NUDP LinkFromServer kept TLS fields: %+v", c)
+	}
+}

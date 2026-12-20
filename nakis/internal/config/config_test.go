@@ -205,3 +205,148 @@ func TestLoadServerStrictJSON(t *testing.T) {
 		t.Fatal("server listen port 0 accepted")
 	}
 }
+
+func cfgNudpKey() string {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i + 1)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func TestLoadClientNudp(t *testing.T) {
+	key := cfgNudpKey()
+	body := `{"server":"1.2.3.4:443","uuid":"` + cfgUUID + `","transport":"nudp","nudp_key":"` + key + `","nudp_split":true,"max_carriers":8}`
+	p := writeTemp(t, "client-nudp.json", body)
+	c, err := LoadClient(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Transport != "nudp" || c.NUDPKey != key || !c.NUDPSplit {
+		t.Fatalf("loaded NUDP client = %+v", c)
+	}
+	if c.MaxCarriers != 1 {
+		t.Fatalf("NUDP max_carriers = %d, want 1", c.MaxCarriers)
+	}
+	if c.SNI != "" || len(c.TLSPins) != 0 || c.ECHConfig != "" {
+		t.Fatalf("unexpected TLS fields in NUDP config: %+v", c)
+	}
+}
+
+func nudpClient() ClientConfig {
+	c := DefaultClient()
+	c.Server = "1.2.3.4:443"
+	c.UUID = cfgUUID
+	c.SNI = ""
+	c.Transport = "nudp"
+	c.NUDPKey = cfgNudpKey()
+	return c
+}
+
+func TestClientNudpValidation(t *testing.T) {
+	base := nudpClient()
+	if err := base.Tidy(); err != nil {
+		t.Fatalf("valid NUDP client rejected: %v", err)
+	}
+	if base.MaxCarriers != 1 {
+		t.Fatalf("NUDP MaxCarriers = %d, want 1", base.MaxCarriers)
+	}
+	cases := []struct {
+		name string
+		mod  func(*ClientConfig)
+	}{
+		{"missing-key", func(c *ClientConfig) { c.NUDPKey = "" }},
+		{"bad-key-base64", func(c *ClientConfig) { c.NUDPKey = "!!!" }},
+		{"short-key", func(c *ClientConfig) { c.NUDPKey = base64.StdEncoding.EncodeToString(make([]byte, 16)) }},
+		{"zero-key", func(c *ClientConfig) { c.NUDPKey = base64.StdEncoding.EncodeToString(make([]byte, 32)) }},
+		{"sni", func(c *ClientConfig) { c.SNI = "example.com" }},
+		{"pins", func(c *ClientConfig) { c.TLSPins = []string{strings.Repeat("ab", 32)} }},
+		{"ech", func(c *ClientConfig) { c.ECHConfig = base64.StdEncoding.EncodeToString([]byte{1, 2, 3}) }},
+		{"send-pack", func(c *ClientConfig) { c.SendPack = 16000 }},
+		{"send-tail", func(c *ClientConfig) { c.SendTail = 256 }},
+		{"shape", func(c *ClientConfig) { c.ShapeUp = [][2]int{{1, 100}} }},
+		{"bad-transport", func(c *ClientConfig) { c.Transport = "quic" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := nudpClient()
+			tc.mod(&c)
+			if err := c.Tidy(); err == nil {
+				t.Fatalf("Tidy accepted invalid NUDP client: %+v", c)
+			}
+		})
+	}
+	t.Run("tcp-rejects-nudp-fields", func(t *testing.T) {
+		c := validClient()
+		c.NUDPKey = cfgNudpKey()
+		if err := c.Tidy(); err == nil {
+			t.Fatal("TCP client accepted nudp_key")
+		}
+		c = validClient()
+		c.NUDPSplit = true
+		if err := c.Tidy(); err == nil {
+			t.Fatal("TCP client accepted nudp_split")
+		}
+	})
+}
+
+func TestLoadServerNudp(t *testing.T) {
+	key := cfgNudpKey()
+	body := `{"uuid":"` + cfgUUID + `","listen":"0.0.0.0:8443","transport":"nudp","nudp_key":"` + key + `"}`
+	p := writeTemp(t, "server-nudp.json", body)
+	s, err := LoadServer(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Transport != "nudp" || s.NUDPKey != key || s.TLSCert != "" || s.TLSKey != "" {
+		t.Fatalf("loaded NUDP server = %+v", s)
+	}
+}
+
+func nudpServer() ServerConfig {
+	s := DefaultServer()
+	s.UUID = cfgUUID
+	s.Listen = "0.0.0.0:8443"
+	s.Transport = "nudp"
+	s.NUDPKey = cfgNudpKey()
+	return s
+}
+
+func TestServerNudpValidation(t *testing.T) {
+	base := nudpServer()
+	if err := base.Tidy(); err != nil {
+		t.Fatalf("valid NUDP server rejected: %v", err)
+	}
+	cases := []struct {
+		name string
+		mod  func(*ServerConfig)
+	}{
+		{"missing-key", func(s *ServerConfig) { s.NUDPKey = "" }},
+		{"bad-key-base64", func(s *ServerConfig) { s.NUDPKey = "!!!" }},
+		{"short-key", func(s *ServerConfig) { s.NUDPKey = base64.StdEncoding.EncodeToString(make([]byte, 16)) }},
+		{"zero-key", func(s *ServerConfig) { s.NUDPKey = base64.StdEncoding.EncodeToString(make([]byte, 32)) }},
+		{"tls-cert", func(s *ServerConfig) { s.TLSCert = "cert.pem" }},
+		{"tls-key", func(s *ServerConfig) { s.TLSKey = "key.pem" }},
+		{"ech-keys", func(s *ServerConfig) { s.ECHKeys = []ECHKey{{Config: "AQID", Key: "BAU="}} }},
+		{"send-pack", func(s *ServerConfig) { s.SendPack = 16000 }},
+		{"send-tail", func(s *ServerConfig) { s.SendTail = 256 }},
+		{"shape", func(s *ServerConfig) { s.ShapeUp = [][2]int{{1, 100}} }},
+		{"bad-transport", func(s *ServerConfig) { s.Transport = "quic" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nudpServer()
+			tc.mod(&s)
+			if err := s.Tidy(); err == nil {
+				t.Fatalf("Tidy accepted invalid NUDP server: %+v", s)
+			}
+		})
+	}
+	t.Run("tcp-rejects-nudp-key", func(t *testing.T) {
+		s := validServer()
+		s.NUDPKey = cfgNudpKey()
+		if err := s.Tidy(); err == nil {
+			t.Fatal("TCP server accepted nudp_key")
+		}
+	})
+}

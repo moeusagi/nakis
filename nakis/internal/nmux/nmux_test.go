@@ -534,3 +534,209 @@ func TestNoCoalesceFlagRoutesScheduleToFastQueue(t *testing.T) {
 		t.Fatalf("noCoalesce stream not routed exclusively to fast queue")
 	}
 }
+
+type packetRecordConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (c *packetRecordConn) Write(p []byte) (int, error) {
+	cp := append([]byte(nil), p...)
+	c.mu.Lock()
+	c.writes = append(c.writes, cp)
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func (c *packetRecordConn) snapshot() [][]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([][]byte, len(c.writes))
+	copy(out, c.writes)
+	return out
+}
+
+func TestPacketModeWritesOneCompleteFramePerCarrierWrite(t *testing.T) {
+	opts := Options{
+		Packet:           true,
+		WriteTimeout:     2 * time.Second,
+		TickMin:          time.Hour,
+		ProbeAfter:       time.Hour,
+		SilentPing:       time.Hour,
+		PongTimeout:      time.Hour,
+		HalfCloseTimeout: 2 * time.Second,
+		InitialWindow:    512 << 10,
+		MaxWindow:        1 << 20,
+	}
+	c1, c2 := net.Pipe()
+	rec := &packetRecordConn{Conn: c1}
+	client := ClientWith(rec, opts)
+	server := ServerWith(c2, opts)
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+	})
+
+	cs1, err := client.Open(KindStream, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss1 := acceptStream(t, server)
+	cs2, err := client.Open(KindStream, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss2 := acceptStream(t, server)
+
+	payload1 := bytes.Repeat([]byte{0x11}, 100<<10)
+	payload2 := bytes.Repeat([]byte{0x22}, 90<<10)
+	got1 := make([]byte, len(payload1))
+	got2 := make([]byte, len(payload2))
+
+	readErr := make(chan error, 2)
+	go func() {
+		_, err := io.ReadFull(ss1, got1)
+		readErr <- err
+	}()
+	go func() {
+		_, err := io.ReadFull(ss2, got2)
+		readErr <- err
+	}()
+
+	writeDone := make(chan error, 2)
+	go func() {
+		_, err := cs1.Write(payload1)
+		writeDone <- err
+	}()
+	go func() {
+		_, err := cs2.Write(payload2)
+		writeDone <- err
+	}()
+	client.PingNow()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-writeDone:
+			if err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("packet-mode write timed out")
+		}
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-readErr:
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("packet-mode read timed out")
+		}
+	}
+	if !bytes.Equal(got1, payload1) || !bytes.Equal(got2, payload2) {
+		t.Fatal("packet-mode payload mismatch")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sawPing := false
+		for _, w := range rec.snapshot() {
+			if len(w) >= headerSize && w[0] == framePing {
+				sawPing = true
+			}
+		}
+		if sawPing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ping frame was not written")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	writes := rec.snapshot()
+	if len(writes) == 0 {
+		t.Fatal("no carrier writes recorded")
+	}
+	var saw1, saw2, sawPing bool
+	maxData := 0
+	for i, w := range writes {
+		if len(w) < headerSize {
+			t.Fatalf("carrier write %d is short: %d bytes", i, len(w))
+		}
+		ln := int(binary.BigEndian.Uint16(w[5:7]))
+		if len(w) != headerSize+ln {
+			t.Fatalf("carrier write %d contains %d bytes, want exactly one frame of %d bytes", i, len(w), headerSize+ln)
+		}
+		typ := w[0]
+		id := binary.BigEndian.Uint32(w[1:5])
+		switch typ {
+		case framePing:
+			sawPing = true
+		case frameData:
+			if ln > maxData {
+				maxData = ln
+			}
+			if id == 1 {
+				saw1 = true
+			}
+			if id == 3 {
+				saw2 = true
+			}
+		}
+	}
+	if !saw1 || !saw2 {
+		t.Fatalf("missing data frames: stream1=%v stream2=%v", saw1, saw2)
+	}
+	if !sawPing {
+		t.Fatal("ping frame missing from carrier writes")
+	}
+	if maxData > maxPayload {
+		t.Fatalf("data frame payload %d exceeds maxPayload %d", maxData, maxPayload)
+	}
+}
+
+func TestPacketModeDoesNotWaitForCoalescingOrPacing(t *testing.T) {
+	fc := &fakeConn{}
+	s := testSession()
+	s.conn = fc
+	s.packet = true
+	s.writeTimeout = 2 * time.Second
+	delayed := scheduler.DefaultOptions()
+	delayed.MinDelay = 5 * time.Second
+	delayed.MaxDelay = 5 * time.Second
+	s.agg = scheduler.NewWith(delayed)
+	st := testStream(s, 1, []byte("datagram"))
+	s.schedule(st)
+
+	runDone := make(chan struct{})
+	go func() {
+		s.writeLoop()
+		close(runDone)
+	}()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	select {
+	case <-runDone:
+		// writeLoop should still be running while idle; seeing it exit early
+		// means it likely failed.
+		t.Fatal("packet writeLoop exited before close")
+	case <-time.After(250 * time.Millisecond):
+	}
+	st.mu.Lock()
+	out := len(st.out)
+	st.mu.Unlock()
+	if out != 0 {
+		t.Fatalf("packet stream still has %d queued bytes; writeLoop delayed by pacing", out)
+	}
+	close(s.done)
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("packet writeLoop did not stop")
+	}
+}

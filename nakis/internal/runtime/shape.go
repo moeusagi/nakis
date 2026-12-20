@@ -104,11 +104,29 @@ func clampInt(v, lo, hi int) int {
 }
 
 func clientMuxOptions(cfg config.ClientConfig, tuner *autotune.Machine) nmux.Options {
+	if cfg.Transport == "nudp" {
+		return packetMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, tuner)
+	}
 	return buildMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
 func serverMuxOptions(cfg config.ServerConfig, tuner *autotune.Machine) nmux.Options {
+	if cfg.Transport == "nudp" {
+		return packetMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, tuner)
+	}
 	return buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
+}
+
+// packetMuxOptions keeps the mux window and autotuning but disables batching,
+// coalescing, shaping and pacing: every mux frame becomes one NUDP packet.
+func packetMuxOptions(up bool, maxStreams, window, maxWindow int, tuner *autotune.Machine) nmux.Options {
+	sendPack := 32 << 10
+	if up {
+		sendPack = 20 << 10
+	}
+	o := buildMuxOptions(up, maxStreams, window, maxWindow, sendPack, 512, nil, tuner)
+	o.Packet = true
+	return o
 }
 
 func dohLookup(r *doh.Resolver) func(context.Context, string) ([]net.IPAddr, error) {

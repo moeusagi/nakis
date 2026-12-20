@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -33,6 +35,7 @@ usage:
   nakis server -c server.json [-v]     run the tunnel server
   nakis cert   -name HOST [-out DIR]   make a self-signed certificate and print its pin
   nakis ech    -public-name HOST [-out DIR]  make an ECH key pair and print config snippets
+  nakis key    [-out FILE]             make a NUDP pre-shared key and print config snippets
   nakis link   -c client.json [-name N]      turn a client config into a nakis:// link
   nakis link   -s server.json -host H [-nopin] [-name N]  make a share link for a server
   nakis link   -d LINK                       decode a link into client.json
@@ -54,6 +57,8 @@ func main() {
 		runCert(os.Args[2:])
 	case "ech":
 		runECH(os.Args[2:])
+	case "key":
+		runKey(os.Args[2:])
 	case "link":
 		runLink(os.Args[2:])
 	case "sub":
@@ -233,6 +238,38 @@ func runECH(args []string) {
 	}
 	server, _ := json.MarshalIndent([]config.ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
 	fmt.Printf("server.json:\n  \"ech_keys\": %s\n\nclient.json:\n  \"ech_config\": %q\n", server, kit.ConfigList)
+}
+
+func runKey(args []string) {
+	fs := flag.NewFlagSet("key", flag.ExitOnError)
+	out := fs.String("out", "", "write the base64 key to this file instead of printing snippets")
+	_ = fs.Parse(args)
+	var raw [32]byte
+	for {
+		if _, err := rand.Read(raw[:]); err != nil {
+			fmt.Fprintln(os.Stderr, "key:", err)
+			os.Exit(1)
+		}
+		zero := true
+		for _, b := range raw {
+			if b != 0 {
+				zero = false
+				break
+			}
+		}
+		if !zero {
+			break
+		}
+	}
+	key := base64.StdEncoding.EncodeToString(raw[:])
+	if *out != "" {
+		if err := os.WriteFile(*out, []byte(key+"\n"), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, "key:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	fmt.Printf("server.json:\n  \"transport\": \"nudp\",\n  \"nudp_key\": %q\n\nclient.json:\n  \"transport\": \"nudp\",\n  \"nudp_key\": %q\n", key, key)
 }
 
 func runLink(args []string) {

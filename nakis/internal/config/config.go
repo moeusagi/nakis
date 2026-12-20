@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/n-yarvex/nakis/internal/nudp"
 	"github.com/n-yarvex/nakis/internal/protocol"
 )
 
@@ -29,6 +30,9 @@ type ClientConfig struct {
 	Listen      string   `json:"listen"`
 	Server      string   `json:"server"`
 	UUID        string   `json:"uuid"`
+	Transport   string   `json:"transport"`
+	NUDPKey     string   `json:"nudp_key"`
+	NUDPSplit   bool     `json:"nudp_split"`
 	LogLevel    string   `json:"log_level"`
 	SNI         string   `json:"sni"`
 	TLSPins     []string `json:"tls_pins"`
@@ -46,6 +50,8 @@ type ClientConfig struct {
 type ServerConfig struct {
 	Listen     string   `json:"listen"`
 	UUID       string   `json:"uuid"`
+	Transport  string   `json:"transport"`
+	NUDPKey    string   `json:"nudp_key"`
 	DoH        []string `json:"doh"`
 	LogLevel   string   `json:"log_level"`
 	TLSCert    string   `json:"tls_cert"`
@@ -61,6 +67,7 @@ type ServerConfig struct {
 
 func DefaultClient() ClientConfig {
 	return ClientConfig{
+		Transport:   "tcp",
 		MaxCarriers: 32,
 		MaxStreams:  128,
 		Window:      256 << 10,
@@ -74,6 +81,7 @@ func DefaultClient() ClientConfig {
 
 func DefaultServer() ServerConfig {
 	return ServerConfig{
+		Transport:  "tcp",
 		MaxStreams: 1024,
 		Window:     256 << 10,
 		MaxWindow:  8 << 20,
@@ -214,33 +222,16 @@ func (c *ClientConfig) Tidy() error {
 		return err
 	}
 	c.Server = servers
-	if c.SNI != "" {
-		if c.SNI, err = normHost(c.SNI); err != nil {
-			return fmt.Errorf("sni: %w", err)
-		}
+	c.Transport = strings.ToLower(strings.TrimSpace(c.Transport))
+	if c.Transport == "" {
+		c.Transport = "tcp"
+	}
+	if c.Transport != "tcp" && c.Transport != "nudp" {
+		return fmt.Errorf("transport must be \"tcp\" or \"nudp\", got %q", c.Transport)
 	}
 	c.Listen = FixListen(c.Listen)
 	if err := normListen(c.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
-	}
-	if c.SNI == "" && len(c.TLSPins) == 0 {
-		return errors.New("tls needs \"sni\" or \"tls_pins\"")
-	}
-	for i, p := range c.TLSPins {
-		n, err := normalizePin(p)
-		if err != nil {
-			return fmt.Errorf("tls_pins[%d]: %w", i, err)
-		}
-		c.TLSPins[i] = n
-	}
-	if c.ECHConfig != "" {
-		raw, err := base64.StdEncoding.DecodeString(c.ECHConfig)
-		if err != nil || len(raw) == 0 {
-			return fmt.Errorf("ech_config: invalid base64 ECHConfigList")
-		}
-	}
-	if c.ECHConfig != "" && c.SNI == "" {
-		return errors.New("ech needs \"sni\"")
 	}
 	if err := checkRange("max_carriers", c.MaxCarriers, 1, 256); err != nil {
 		return err
@@ -254,14 +245,57 @@ func (c *ClientConfig) Tidy() error {
 	if err := checkRange("max_window", c.MaxWindow, c.Window, 256<<20); err != nil {
 		return err
 	}
-	if err := checkRange("send_pack", c.SendPack, 1024, 65535); err != nil {
-		return err
-	}
-	if err := checkRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
-		return err
-	}
-	if err := checkShape(c.ShapeUp); err != nil {
-		return err
+	switch c.Transport {
+	case "tcp":
+		if c.NUDPKey != "" || c.NUDPSplit {
+			return errors.New("nudp fields need transport \"nudp\"")
+		}
+		if c.SNI != "" {
+			if c.SNI, err = normHost(c.SNI); err != nil {
+				return fmt.Errorf("sni: %w", err)
+			}
+		}
+		if c.SNI == "" && len(c.TLSPins) == 0 {
+			return errors.New("tls needs \"sni\" or \"tls_pins\"")
+		}
+		for i, p := range c.TLSPins {
+			n, err := normalizePin(p)
+			if err != nil {
+				return fmt.Errorf("tls_pins[%d]: %w", i, err)
+			}
+			c.TLSPins[i] = n
+		}
+		if c.ECHConfig != "" {
+			raw, err := base64.StdEncoding.DecodeString(c.ECHConfig)
+			if err != nil || len(raw) == 0 {
+				return fmt.Errorf("ech_config: invalid base64 ECHConfigList")
+			}
+		}
+		if c.ECHConfig != "" && c.SNI == "" {
+			return errors.New("ech needs \"sni\"")
+		}
+		if err := checkRange("send_pack", c.SendPack, 1024, 65535); err != nil {
+			return err
+		}
+		if err := checkRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
+			return err
+		}
+		if err := checkShape(c.ShapeUp); err != nil {
+			return err
+		}
+	case "nudp":
+		if c.SNI != "" || len(c.TLSPins) != 0 || c.ECHConfig != "" {
+			return errors.New("tls fields are not supported with transport \"nudp\"")
+		}
+		if c.SendPack != 20<<10 || c.SendTail != 512 || len(c.ShapeUp) != 0 {
+			return errors.New("send_pack, send_tail and shape_up are not supported with transport \"nudp\"")
+		}
+		if _, err := nudp.ParseKey(c.NUDPKey); err != nil {
+			return err
+		}
+		// NUDP already provides ordering on its own framing; split mode is a
+		// pair of connections for one logical carrier, not multiple carriers.
+		c.MaxCarriers = 1
 	}
 	if err := checkDoH(c.DoH); err != nil {
 		return err
@@ -273,6 +307,13 @@ func (c *ClientConfig) Tidy() error {
 func (s *ServerConfig) Tidy() error {
 	if _, err := protocol.ParseUUID(s.UUID); err != nil {
 		return fmt.Errorf("uuid: %w", err)
+	}
+	s.Transport = strings.ToLower(strings.TrimSpace(s.Transport))
+	if s.Transport == "" {
+		s.Transport = "tcp"
+	}
+	if s.Transport != "tcp" && s.Transport != "nudp" {
+		return fmt.Errorf("transport must be \"tcp\" or \"nudp\", got %q", s.Transport)
 	}
 	s.Listen = FixListen(s.Listen)
 	if err := normListen(s.Listen); err != nil {
@@ -295,30 +336,46 @@ func (s *ServerConfig) Tidy() error {
 	if err := checkRange("max_window", s.MaxWindow, s.Window, 256<<20); err != nil {
 		return err
 	}
-	if err := checkRange("send_pack", s.SendPack, 1024, 65535); err != nil {
-		return err
-	}
-	if err := checkRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
-		return err
-	}
-	if err := checkShape(s.ShapeUp); err != nil {
-		return err
+	switch s.Transport {
+	case "tcp":
+		if s.NUDPKey != "" {
+			return errors.New("nudp_key needs transport \"nudp\"")
+		}
+		if err := checkRange("send_pack", s.SendPack, 1024, 65535); err != nil {
+			return err
+		}
+		if err := checkRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
+			return err
+		}
+		if err := checkShape(s.ShapeUp); err != nil {
+			return err
+		}
+		for i, k := range s.ECHKeys {
+			conf, err := base64.StdEncoding.DecodeString(k.Config)
+			if err != nil || len(conf) == 0 {
+				return fmt.Errorf("ech_keys[%d].config: invalid base64", i)
+			}
+			key, err := base64.StdEncoding.DecodeString(k.Key)
+			if err != nil || len(key) == 0 {
+				return fmt.Errorf("ech_keys[%d].key: invalid base64", i)
+			}
+		}
+		if s.TLSCert == "" || s.TLSKey == "" {
+			return errors.New("tls needs tls_cert and tls_key (make them with: nakis cert)")
+		}
+	case "nudp":
+		if s.TLSCert != "" || s.TLSKey != "" || len(s.ECHKeys) != 0 {
+			return errors.New("tls fields are not supported with transport \"nudp\"")
+		}
+		if s.SendPack != 32<<10 || s.SendTail != 512 || len(s.ShapeUp) != 0 {
+			return errors.New("send_pack, send_tail and shape_up are not supported with transport \"nudp\"")
+		}
+		if _, err := nudp.ParseKey(s.NUDPKey); err != nil {
+			return err
+		}
 	}
 	if err := checkDoH(s.DoH); err != nil {
 		return err
-	}
-	for i, k := range s.ECHKeys {
-		conf, err := base64.StdEncoding.DecodeString(k.Config)
-		if err != nil || len(conf) == 0 {
-			return fmt.Errorf("ech_keys[%d].config: invalid base64", i)
-		}
-		key, err := base64.StdEncoding.DecodeString(k.Key)
-		if err != nil || len(key) == 0 {
-			return fmt.Errorf("ech_keys[%d].key: invalid base64", i)
-		}
-	}
-	if s.TLSCert == "" || s.TLSKey == "" {
-		return errors.New("tls needs tls_cert and tls_key (make them with: nakis cert)")
 	}
 	return nil
 }

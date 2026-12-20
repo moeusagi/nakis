@@ -45,11 +45,13 @@ type Options struct {
 	HalfCloseTimeout time.Duration
 	InitialWindow    int
 	MaxWindow        int
+	Packet           bool
 }
 
 type Session struct {
 	conn   io.ReadWriteCloser
 	client bool
+	packet bool
 
 	mu      sync.Mutex
 	streams map[uint32]*Stream
@@ -113,6 +115,7 @@ func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Sessio
 	s := &Session{
 		conn:          conn,
 		client:        client,
+		packet:        o.Packet,
 		streams:       make(map[uint32]*Stream),
 		nextID:        1,
 		done:          make(chan struct{}),
@@ -495,6 +498,42 @@ func (s *Session) writeLoop() {
 			queued, streams, small := s.scan()
 			if urgent == 0 && fast == 0 && queued == 0 {
 				break
+			}
+			if s.packet {
+				// Packet transports carry exactly one mux frame per record,
+				// with no coalescing, shaping or pacing delay.
+				isUrgent := urgent > 0
+				if isUrgent {
+					buf = s.drainUrgent()
+				} else {
+					buf = s.batchFast(buf[:0])
+				}
+				if len(buf) == 0 {
+					continue
+				}
+				rtt := time.Duration(s.rtt.Load())
+				off := 0
+				for _, end := range frameEnds(buf) {
+					if end <= off {
+						continue
+					}
+					t0 := time.Now()
+					if err := s.writeChunk(buf[off:end]); err != nil {
+						s.fail(err)
+						return
+					}
+					if !isUrgent {
+						s.report(scheduler.Sample{Bytes: end - off, Queued: queued, Streams: streams, Small: small, Frames: 1, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: true})
+					}
+					off = end
+				}
+				if off < len(buf) {
+					if err := s.writeChunk(buf[off:]); err != nil {
+						s.fail(err)
+						return
+					}
+				}
+				continue
 			}
 			if fast > 0 {
 				// UoT streams are never coalesced with other streams or other
