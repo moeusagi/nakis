@@ -5,11 +5,20 @@
 # 用法：
 #   bash nakis-install.sh                  没装过就走安装向导，装过就进管理菜单
 #   nakisctl <命令>                         安装后会把自己复制成 nakisctl，之后直接用它
+#   nakisctl                               不带参数：没安装就安装，装过就打开菜单
 #
-# 命令：
+# 常用命令：
 #   install      安装 / 重装：拉源码、编译、向导配置、启动服务
-#   config       重新配置（每一项都显示当前值，回车保持不变）
-#   link         显示分享链接与订阅内容（nakis://… 与 base64 订阅文本）
+#   config       重新配置（每一项都显示当前值，回车保持不变；高级项可选）
+#   link|links|sub  显示分享链接与订阅文本（nakis://… 与 base64）
+#   detail       查看完整细节：传输、安全、证书 / 密钥指纹、性能参数、文件与端口
+#   status       状态摘要（服务、版本、传输、地址、最近日志）
+#   check        完整体检：配置校验、服务、端口、证书 / 密钥、防火墙、BBR、资源
+#   firewall     尝试在 ufw / firewalld 放行当前 TCP 端口
+#   transport [tcp|nudp]  切换传输方式（不改地址等其它设置；切换后自动重建链接）
+#   decode <LINK> [FILE]  把 nakis:// 链接解析成 client.json（FILE 可保存）
+#   nodes <FILE|URL> [-n N]  查看订阅节点；-n N 输出第 N 个节点的 client.json
+#   rotate-key   重新生成 NUDP 预共享密钥（仅 NUDP 模式；旧链接立刻失效）
 #   start | stop | restart | status
 #   logs [-f]    查看日志，-f 持续跟随
 #   update       拉最新源码并重新编译，保留全部配置
@@ -17,24 +26,28 @@
 #   cert         重新生成自签证书（旧链接里的指纹会失效）
 #   ech          重新生成 ECH 密钥
 #   sync-cert    把你自己的证书重新复制进来（续期之后用）
-#   check        体检：端口、防火墙、拥塞控制、公网地址
+#   tune         手动执行系统调优（2G Swap + BBR 参数）
 #   uninstall [-y]  卸载（-y 不再确认）
 #   menu         打开管理菜单
-#   tune         手动执行系统调优（2G Swap + BBR 参数）
 #
-# 无人值守：任何设置项都可以用 NAKIS_<名字> 环境变量给出，给了就不再询问：
-#   NAKIS_HOSTS=1.2.3.4,vpn.example.com  客户端连接用的地址（可多个，每个出一条链接）
+# 无人值守：任何设置项都可以用 NAKIS_<名字> 环境变量给出，环境变量优先且不再询问：
+#   NAKIS_HOSTS=1.2.3.4,vpn.example.com  客户端连接地址（多个用逗号隔开，每个出一条链接）
 #   NAKIS_PORT=8443          监听端口            NAKIS_PUBLIC_PORT=443  对外端口（端口转发时才需要）
 #   NAKIS_BIND=0.0.0.0       监听地址            NAKIS_UUID=<uuid>      不给就随机生成
 #   NAKIS_NODE_NAME=nakis    客户端里显示的节点名
-#   NAKIS_TLS_MODE=self|own
-#   NAKIS_CERT_SRC=<证书文件> NAKIS_KEY_SRC=<私钥文件>   （own 模式）
+#   NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP + PSK）
+#   NAKIS_NUDP_KEY=<base64>   NUDP 预共享密钥（32 字节标准 base64；不给自动生成）
+#   NAKIS_TLS_MODE=self|own   TCP 加密方式      NAKIS_CERT_SRC=<证书> NAKIS_KEY_SRC=<私钥>
 #   NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
-#   NAKIS_TRANSPORT=tcp|nudp  服务端传输方式（默认 tcp）
-#   NAKIS_NUDP_KEY=<base64>    NUDP 预共享密钥（32 字节；不给自动生成）
+#   NAKIS_DOH=<https://...>  逗号分隔的自定义 DoH（服务端解析目标域名用；空=内置）
+#   NAKIS_LOG_LEVEL=debug|info|warn|error
+#   NAKIS_MAX_STREAMS=1024   每 carrier 最大并发流
+#   NAKIS_WINDOW=262144      单流初始窗口          NAKIS_MAX_WINDOW=8388608  单流窗口上限
+#   NAKIS_SEND_PACK=32768    聚包批次上限（仅 TCP） NAKIS_SEND_TAIL=512      尾包阈值（仅 TCP）
+#   NAKIS_SHAPE_UP='[[120,300],[600,1200]]'  上行整形范围 JSON（仅 TCP，最多 8 组）
 # 其他：
 #   NAKIS_YES=1          不提问，全部用环境变量 / 当前值 / 默认值
-#   NAKIS_ADVANCED=1     交互时直接进入高级参数（否则会先问你要不要）
+#   NAKIS_ADVANCED=1     交互时直接进入高级参数（否则先问你是否要调高级项）
 #   NAKIS_REPO / NAKIS_BRANCH / NAKIS_GH_PROXY / NAKIS_GO_VERSION
 #   NAKIS_HOME=<目录>    强制使用「普通用户」布局，全部装进这个目录
 #   NAKIS_TUNE=0         安装时跳过系统调优（默认会做）
@@ -112,13 +125,36 @@ validate() {
     host)   [[ "$v" =~ ^[A-Za-z0-9._:-]+$ ]] && [[ "$v" != *..* ]] ;;
     hosts)  local h; [ -n "$v" ] || return 1
             while IFS= read -r h; do validate host "$h" || return 1; done < <(tr ',' '\n' <<<"$v") ;;
-    doh)    local d; while IFS= read -r d; do
+    doh)    local d rest hostpart; while IFS= read -r d; do
               [ -n "$d" ] || return 1
-              [[ "$d" =~ ^https://[^[:space:]]+$ ]] || return 1
-            done < <(tr ',' '
-' <<<"$v") ;;
+              case "$d" in https://*) ;; *) return 1 ;; esac
+              case "$d" in *'"'*|*'\'*|*'<'*|*'>'*|*'#'*|*[[:space:][:cntrl:]]*) return 1 ;; esac
+              rest=${d#https://}
+              case "$rest" in *'@'*) return 1 ;; esac
+              hostpart=${rest%%/*}; hostpart=${hostpart%%\?*}
+              [ -n "$hostpart" ] || return 1
+              [[ "$hostpart" =~ [A-Za-z0-9] ]] || return 1
+            done < <(tr ',' '\n' <<<"$v") ;;
+    shape)  local rest inner pair a b n=0
+            v=${v// /}
+            if [ -z "$v" ] || [ "$v" = "[]" ]; then return 0; fi
+            [[ "$v" == \[*\] ]] || return 1
+            inner=${v#\[}; inner=${inner%\]}
+            [[ "$inner" =~ ^(\[[0-9]+,[0-9]+\],?)+$ ]] || return 1
+            [[ "$inner" != *, ]] || return 1
+            while IFS= read -r pair; do
+              a=${pair#\[}; a=${a%,*}; b=${pair##*,}; b=${b%\]}
+              [[ "$a" =~ ^[0-9]+$ ]] && [[ "$b" =~ ^[0-9]+$ ]] || return 1
+              [ "$a" -ge 1 ] && [ "$b" -ge "$a" ] && [ "$b" -le 16382 ] || return 1
+              n=$((n + 1))
+            done < <(grep -o '\[[0-9][0-9]*,[0-9][0-9]*\]' <<<"$v")
+            [ "$n" -ge 1 ] && [ "$n" -le 8 ] ;;
     raw)    return 0 ;;
-    bind)   [[ "$v" =~ ^[0-9A-Fa-f:.]+$ ]] ;;
+    bind)   local b=$v
+            if [[ "$b" == \[*\] ]]; then b=${b#\[}; b=${b%\]}
+            elif [[ "$b" == *\[* || "$b" == *\]* ]]; then return 1
+            fi
+            [ -n "$b" ] && [[ "$b" =~ ^[0-9A-Fa-f:.]+$ ]] ;;
     name)   [ "${#v}" -le 60 ] && [[ "$v" != *[\"\\\&\#\?%\$\`]* ]] && [[ "$v" =~ ^[^[:cntrl:]]+$ ]] ;;
     tls)    [ "$v" = self ] || [ "$v" = own ] ;;
     transport) [ "$v" = tcp ] || [ "$v" = nudp ] ;;
@@ -135,14 +171,14 @@ KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TRANSPORT NUDP_KEY TLS_MODE CER
 set_defaults() {
   HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; UUID=; NODE_NAME=nakis
   TRANSPORT=tcp; NUDP_KEY=; TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
-  DOH=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=262144; MAX_WINDOW=8388608; SEND_PACK=20000; SEND_TAIL=512; SHAPE_UP=[]
+  DOH=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=262144; MAX_WINDOW=8388608; SEND_PACK=32768; SEND_TAIL=512; SHAPE_UP=[]
 }
 
 kind_of() {
   case "$1" in
     HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; UUID) echo uuid ;;
     NODE_NAME) echo name ;; TRANSPORT) echo transport ;; NUDP_KEY) echo nudpkey ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
-    ECH) echo bit ;; DOH) echo doh ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65535 ;; SHAPE_UP) echo raw ;;
+    ECH) echo bit ;; DOH) echo doh ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65534 ;; SHAPE_UP) echo shape ;;
     LOG_LEVEL) echo level ;;
   esac
 }
@@ -150,8 +186,11 @@ kind_of() {
 load_settings() {
   set_defaults
   [ -f "$SETTINGS" ] || return 0
-  local k v
-  while IFS='=' read -r k v; do
+  local k v line
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
+    k=${line%%=*}
+    v=${line#*=}
     [[ "$k" =~ ^[A-Z_]+$ ]] || continue
     case " ${KEYS[*]} " in *" $k "*) ;; *) continue ;; esac
     printf -v "$k" '%s' "$v"
@@ -185,12 +224,14 @@ interactive() { [ "${NAKIS_YES:-}" != 1 ] && have_tty; }
 
 ADVANCED=${NAKIS_ADVANCED:-0}
 
+env_set() { local n="NAKIS_$1"; [ -n "${!n+x}" ]; }
+
 prompt() {
   local key=$1 text=$2 opt=${3:-} adv=${4:-} kind env val cur shown
   kind=$(kind_of "$key"); env="NAKIS_$key"; cur=${!key}
   if [ -n "${!env+x}" ]; then
     val=${!env}
-    case "$kind" in hosts|doh) val=${val// /} ;; esac
+    case "$kind" in hosts|doh|shape) val=${val// /} ;; esac
     if [ -z "$val" ] && [ "$opt" = opt ]; then printf -v "$key" '%s' ""; return 0; fi
     validate "$kind" "$val" || die "环境变量 $env 不合法：$val"
     printf -v "$key" '%s' "$val"; return 0
@@ -204,12 +245,12 @@ prompt() {
     val=${val#"${val%%[![:space:]]*}"}; val=${val%"${val##*[![:space:]]}"}
     if [ -z "$val" ]; then val=$cur; fi
     if [ "$val" = - ]; then val=; fi
-    case "$kind" in hosts|doh) val=${val// /} ;; esac
+    case "$kind" in hosts|doh|shape) val=${val// /} ;; esac
     if [ -z "$val" ]; then
       if [ "$opt" = opt ]; then printf -v "$key" '%s' ""; return 0; fi
       warn "这一项不能为空"; continue
     fi
-    validate "$kind" "$val" || { warn "格式不对，请重新输入"; continue; }
+    validate "$kind" "$val" || { warn "格式不对，请重新输入（$text）"; continue; }
     printf -v "$key" '%s' "$val"; return 0
   done
 }
@@ -479,6 +520,7 @@ render_server_json() {
   if [ "$ECH" = 1 ]; then
     ech_json=$(cat "$CONF/ech_keys.json" 2>/dev/null) && [ -n "$ech_json" ] || { warn "read ech_keys failed"; return 1; }
   fi
+  if [[ "$listen" == \[*\] ]]; then listen=${listen#\[}; listen=${listen%\]}; fi
   [[ "$listen" == *:* ]] && listen="[$listen]"
   listen="$listen:$PORT"
   if [ -n "$DOH" ]; then
@@ -546,7 +588,7 @@ build_links() {
   : >"$CONF/links.txt.new"
   while IFS= read -r h; do
     [ -n "$h" ] || continue
-    out=$(link_for_host "$h") || die "生成链接失败（地址 $h）：$out"
+    out=$(link_for_host "$h" 2>&1) || { rm -f "$CONF/links.txt.new"; die "生成链接失败（地址 $h）：$out"; }
     echo "$out" >>"$CONF/links.txt.new"
   done < <(tr ',' '\n' <<<"$HOSTS")
   mv -f "$CONF/links.txt.new" "$CONF/links.txt"
@@ -567,6 +609,12 @@ show_links() {
   cat "$CONF/sub.txt"; echo
   echo
   echo "${C_D}文件：$CONF/links.txt（明文链接）、$CONF/sub.txt（订阅文本）${C_0}"
+  if [ "$TRANSPORT" = nudp ]; then
+    echo "${C_D}NUDP：链接内含 PSK 密钥，请像密码一样保密；更换密钥后旧链接会立刻失效。${C_0}"
+  else
+    echo "${C_D}TCP：自签证书的指纹已写进链接；换地址或换证书后请重新复制链接。${C_0}"
+  fi
+  echo "${C_D}云服务器记得在安全组放行 TCP ${PUBLIC_PORT:-$PORT}（NUDP 也只用 TCP，无需放行 UDP）。${C_0}"
   echo
 }
 
@@ -649,15 +697,83 @@ EOF
   ok "内核参数已应用（拥塞控制：$cc，qdisc：$qdisc）"
 }
 
+# ---------------------------------------------------------------- 细节工具 ----
+
+hash_hex() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+  else
+    printf '%s' "$1" | cksum | tr ' ' '-'
+  fi
+}
+
+file_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || echo '?'
+}
+
+file_size() {
+  if [ -r "$1" ]; then wc -c <"$1" | tr -d ' '; else echo '?'; fi
+}
+
+cert_field() {
+  local opt=$1 file=${2:-$CONF/cert.pem}
+  command -v openssl >/dev/null 2>&1 || return 1
+  [ -r "$file" ] || return 1
+  openssl x509 -in "$file" -noout "$opt" 2>/dev/null
+}
+
+cert_pin_hex() {
+  local file=${1:-$CONF/cert.pem}
+  command -v openssl >/dev/null 2>&1 || return 1
+  [ -r "$file" ] || return 1
+  openssl x509 -in "$file" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//' | tr -d ':' | tr 'A-F' 'a-f'
+}
+
+first_link_pin() {
+  local line
+  line=$(head -n 1 "$CONF/links.txt" 2>/dev/null) || return 0
+  sed -n 's/.*[?&]pin=\([^&#]*\).*/\1/p' <<<"$line"
+}
+
+print_next_steps() {
+  echo "${C_B}下一步${C_0}"
+  echo "  1) 把上面的 nakis:// 链接复制到支持 nakis 链接的客户端（或导入订阅文本）。"
+  echo "  2) 管理菜单：$CTL menu    状态：$CTL status    详细配置：$CTL detail    体检：$CTL check"
+  echo "  3) 云服务器请在厂商控制台安全组放行 TCP ${PUBLIC_PORT:-$PORT}（NUDP 也只用 TCP，无需放行 UDP）。"
+  echo "  4) 客户端连不上时先看日志：$CTL logs；再运行体检：$CTL check。"
+  if [ "$TRANSPORT" = tcp ] && [ "$TLS_MODE" = self ]; then
+    echo "  5) 自签证书指纹在链接里；换服务器地址后请重新运行 nakisctl link 并更新客户端。"
+  elif [ "$TRANSPORT" = nudp ]; then
+    echo "  5) 链接包含 NUDP 预共享密钥，请只发给可信的人；密钥在 $CONF/nudp.key（权限 600）。"
+  fi
+  echo
+}
+
 # ---------------------------------------------------------------- 流程 ----
 
 is_installed() { [ -x "$BIN" ] && [ -f "$CONF/server.json" ] && [ -f "$SETTINGS" ]; }
 
 check_port_free() {
-  if port_in_use "$PORT" && ! server_alive; then
+  local saved=
+  saved=$(sed -n 's/^PORT=//p' "$SETTINGS" 2>/dev/null | head -n 1)
+  while port_in_use "$PORT"; do
+    # 如果占用者就是当前正在运行的 nakis 且端口没变，重启服务是正常操作。
+    if server_alive && [ -n "$saved" ] && [ "$saved" = "$PORT" ]; then
+      return 0
+    fi
     warn "端口 $PORT 已被别的程序占用"
-    if interactive; then prompt PORT "换一个监听端口"; fi
-  fi
+    if env_set PORT; then
+      die "环境变量 NAKIS_PORT=$PORT 指定的端口已被占用，请换一个值后重试"
+    fi
+    if ! interactive; then
+      die "端口 $PORT 已被占用，请设置 NAKIS_PORT=<可用端口> 后重试"
+    fi
+    prompt PORT "换一个监听端口"
+  done
 }
 
 do_install() {
@@ -677,7 +793,7 @@ do_install() {
   open_firewall "$PORT"
   restart_and_report
   show_links
-  echo "管理命令：$([ -x "$CTL" ] && echo "$CTL" || echo "bash nakis-install.sh")  （菜单 / status / logs / config / update / uninstall）"
+  print_next_steps
 }
 
 do_config() {
@@ -689,6 +805,7 @@ do_config() {
   open_firewall "$PORT"
   restart_and_report
   show_links
+  print_next_steps
 }
 
 do_update() {
@@ -731,40 +848,413 @@ do_sync_cert() {
   apply_config; restart_and_report
 }
 
-do_check() {
+do_rotate_key() {
+  is_installed || die "还没有安装，请先运行：nakisctl install"
   load_settings
-  echo "系统：$(uname -sm)  布局：$LAYOUT  systemd：$(use_systemd && echo 是 || echo 否)"
-  [ -x "$BIN" ] && echo "程序：$BIN（$("$BIN" version 2>/dev/null)）" || echo "程序：未安装"
-  echo "监听端口 $PORT：$(listening && echo 正在监听 || echo 未监听)"
-  local ip; ip=$(detect_ip); echo "公网 IPv4：${ip:-取不到}"
-  if [ -n "$HOSTS" ] && [ -n "$ip" ] && [[ "$HOSTS" =~ ^[0-9.,]+$ ]] && [[ ",$HOSTS," != *",$ip,"* ]]; then
-    warn "配置里的地址（$HOSTS）和本机公网 IP（$ip）不一致，如果不是 NAT / 转发请用 nakisctl config 修改"
+  [ "$TRANSPORT" = nudp ] || die "只有 NUDP 模式使用预共享密钥（当前是 TCP）。切换传输：nakisctl transport nudp"
+  NUDP_KEY=
+  apply_config
+  restart_and_report
+  show_links
+  echo "${C_Y}旧链接里的密钥已经失效；请把上面新生成的链接发给所有客户端。${C_0}"
+}
+
+do_transport() {
+  is_installed || die "还没有安装，请先运行：nakisctl install"
+  load_settings
+  local target=${1:-}
+  if [ -z "$target" ]; then
+    interactive || die "请指定：nakisctl transport tcp|nudp"
+    choose TRANSPORT "选择要切换到的传输方式：" \
+      "tcp 标准 TCP + TLS（兼容已有客户端，支持 ECH / SNI）" \
+      "nudp UDP over TCP（PSK 双向认证，AES-256-GCM，无需证书；仍是 TCP 端口）"
+    target=$TRANSPORT
   fi
-  local avail; avail=$(check_cc)
-  if [[ " $avail " != *" bbr "* ]]; then echo "  提示：本机没有加载 bbr，想用的话先运行：modprobe tcp_bbr"; fi
-  if command -v ufw >/dev/null 2>&1; then echo "ufw：$(ufw status 2>/dev/null | head -n1)"; fi
-  if command -v firewall-cmd >/dev/null 2>&1; then echo "firewalld：$(firewall-cmd --state 2>/dev/null)"; fi
-  echo "云厂商的安全组 / 防火墙需要你自己在控制台放行 TCP $PORT"
+  validate transport "$target" || die "传输方式只能是 tcp 或 nudp"
+  if [ "$target" = "$TRANSPORT" ]; then
+    say "当前已经是 $target 传输；需要重建链接可运行 nakisctl link"
+    return 0
+  fi
+  if [ "$target" = nudp ]; then
+    NUDP_KEY=
+    say "已切换到 NUDP：将自动生成新的预共享密钥，旧 TCP 链接失效。"
+  else
+    say "已切换到 TCP：旧 NUDP 链接和密钥文件将被清理（证书保留 / 缺失时自动生成）。"
+  fi
+  TRANSPORT=$target
+  apply_config
+  restart_and_report
+  show_links
+  if [ "$target" = nudp ]; then
+    echo "${C_Y}提醒：客户端要使用支持 NUDP 的版本并导入上面新链接；链接里带密钥，请保密。${C_0}"
+  else
+    echo "${C_Y}提醒：TCP 链接里的证书指纹已更新；旧客户端需要重新导入新链接。${C_0}"
+  fi
+}
+
+do_decode() {
+  [ -x "$BIN" ] || die "还没有安装 nakis 程序，请先运行：nakisctl install"
+  local link=${1:-} out=${2:-} dir tmp
+  [ -n "$link" ] || die "用法：nakisctl decode <nakis://链接> [输出客户端配置文件]"
+  if [ -z "$out" ]; then
+    "$BIN" link -d "$link" || die "链接解析失败（确认是以 nakis:// 开头且没有断行）"
+    return 0
+  fi
+  dir=$(dirname "$out")
+  [ -d "$dir" ] || mkdir -p "$dir" || die "无法创建目录：$dir"
+  tmp=$(mktemp "${out}.tmp.XXXXXX" 2>/dev/null || echo "${out}.tmp.$$")
+  if ! ( umask 077; "$BIN" link -d "$link" >"$tmp" ); then
+    rm -f "$tmp"
+    die "链接解析失败（确认是以 nakis:// 开头且没有断行）"
+  fi
+  mv -f "$tmp" "$out" || { rm -f "$tmp"; die "无法写入：$out"; }
+  chmod 600 "$out" 2>/dev/null || true
+  ok "已解析并保存客户端配置：$out"
+  say "用法：nakis client -c \"$out\"（客户端默认监听 127.0.0.1:1080）"
+}
+
+do_nodes() {
+  [ -x "$BIN" ] || die "还没有安装 nakis 程序，请先运行：nakisctl install"
+  local src= idx= usage="用法：nakisctl nodes [订阅文件|URL] [-n 节点序号]"
+  if [ $# -eq 0 ]; then
+    src="$CONF/sub.txt"
+    [ -r "$src" ] || die "$usage（没有指定来源，也没找到 $src）"
+  else
+    case "$1" in
+      -n)
+        [ $# -eq 2 ] || die "$usage"
+        src="$CONF/sub.txt"; [ -r "$src" ] || die "没有找到 $src，请给出订阅文件或 URL"
+        idx=$2 ;;
+      *)
+        src=$1; shift
+        if [ $# -eq 0 ]; then :
+        elif [ "$1" = -n ] && [ $# -eq 2 ]; then idx=$2
+        else die "$usage"; fi ;;
+    esac
+  fi
+  if [ -n "$idx" ]; then
+    [[ "$idx" =~ ^[1-9][0-9]*$ ]] || die "-n 需要从 1 开始的节点序号"
+    "$BIN" sub -n "$idx" "$src"
+  else
+    "$BIN" sub "$src"
+  fi
+}
+
+do_detail() {
+  is_installed || die "还没有安装，请先运行：nakisctl install"
+  load_settings
+  echo "${C_B}Nakis 服务端详细配置${C_0}"
+  echo
+  echo "${C_B}布局与文件${C_0}"
+  echo "  布局：$([ "$LAYOUT" = system ] && echo "系统服务（systemd 管理，/etc 与 /var/lib）" || echo "普通用户目录（$BASE）")"
+  echo "  程序：$BIN"
+  [ -x "$BIN" ] && echo "  版本：$("$BIN" version 2>/dev/null)"
+  echo "  配置：$CONF/server.json"
+  local f
+  for f in "$CONF/settings.env" "$CONF/server.json" "$CONF/cert.pem" "$CONF/key.pem" "$CONF/ech_keys.json" "$CONF/nudp.key" "$CONF/links.txt" "$CONF/sub.txt"; do
+    if [ -e "$f" ]; then
+      printf '  文件：%-36s 大小 %s 字节  权限 %s\n' "$f" "$(file_size "$f")" "$(file_mode "$f")"
+    fi
+  done
+  echo "  状态 / 日志目录：$STATE（服务日志：$(log_file)）"
+  echo
+  echo "${C_B}服务与网络${C_0}"
+  if server_alive; then
+    echo "  服务：运行中（PID $(server_sig 2>/dev/null || echo '?')）"
+  else
+    echo "  服务：未运行"
+  fi
+  echo "  监听：$BIND:$PORT（本机 $(listening && echo 正在监听 || echo 未监听)）"
+  echo "  对外端口：${PUBLIC_PORT:-$PORT}（监听端口 $PORT）"
+  echo "  客户端地址：$HOSTS"
+  echo "  节点名称：$NODE_NAME"
+  echo "  uuid：$UUID"
+  echo
+  echo "${C_B}安全与传输${C_0}"
+  if [ "$TRANSPORT" = nudp ]; then
+    echo "  传输：NUDP v1（UDP over TCP 承载 + PSK 双向认证 + AES-256-GCM）"
+    echo "  预共享密钥指纹（SHA-256 前 128 位）：$(hash_hex "$NUDP_KEY" | cut -c1-32)…"
+    echo "  完整密钥：不显示；文件在 $CONF/nudp.key（权限 $(file_mode "$CONF/nudp.key")，$(file_size "$CONF/nudp.key") 字节）"
+    echo "  说明：两端必须使用同一个密钥且客户端支持 NUDP；NUDP 仍使用 TCP 端口，不需要放行 UDP。"
+    echo "  说明：NUDP 不提供 TLS / 前向保密，密钥泄露等于流量可被解密；对高敏感场景请使用 TCP + TLS。"
+  else
+    echo "  传输：TCP / TLS 1.3，加密模式：$TLS_MODE"
+    if [ -r "$CONF/cert.pem" ] && command -v openssl >/dev/null 2>&1; then
+      echo "  证书主体：$(cert_field -subject | sed 's/^subject=//')"
+      echo "  证书签发者：$(cert_field -issuer | sed 's/^issuer=//')"
+      echo "  证书有效期：$(cert_field -dates | tr '\n' ' ')"
+      local cpin lp
+      cpin=$(cert_pin_hex 2>/dev/null || true)
+      echo "  证书 SHA-256 指纹：${cpin:-取不到}"
+      if [ -f "$CONF/links.txt" ]; then
+        lp=$(first_link_pin 2>/dev/null || true)
+        if [ "$TLS_MODE" = self ] && [ -n "$lp" ]; then
+          if [ "$lp" = "$cpin" ]; then echo "  链接里的 pin：与证书一致（${lp}）"; else echo "  链接里的 pin：与当前证书不一致（${lp}），请运行 nakisctl link 重建"; fi
+        elif [ "$TLS_MODE" = self ]; then
+          echo "  链接里的 pin：无（尚未生成链接，运行 nakisctl link）"
+        fi
+      fi
+      if ! openssl x509 -in "$CONF/cert.pem" -noout -checkend 0 >/dev/null 2>&1; then
+        echo "  证书状态：已过期（TCP 客户端会拒绝连接）"
+      fi
+    elif [ -r "$CONF/cert.pem" ]; then
+      echo "  证书：$CONF/cert.pem（未安装 openssl，无法读取详细信息）"
+    else
+      echo "  证书：缺少 $CONF/cert.pem"
+    fi
+    if [ "$TLS_MODE" = own ]; then
+      echo "  自有证书源文件：证书=${CERT_SRC:-未设置} 私钥=${KEY_SRC:-未设置}"
+      echo "  续期后请运行：nakisctl sync-cert"
+    fi
+    echo "  ECH：$([ "$ECH" = 1 ] && echo "已启用（外层 SNI：$ECH_PUBLIC；配置：$CONF/ech_keys.json）" || echo 未启用)"
+    echo "  链接 SNI：${SNI:-（留空，使用地址自身）}"
+    echo "  DoH：${DOH:-内置 DoH}"
+  fi
+  echo
+  echo "${C_B}协议与性能参数${C_0}"
+  echo "  transport=$TRANSPORT  max_streams=$MAX_STREAMS  window=$WINDOW  max_window=$MAX_WINDOW"
+  if [ "$TRANSPORT" != nudp ]; then
+    echo "  send_pack=$SEND_PACK  send_tail=$SEND_TAIL  shape_up=${SHAPE_UP:-[]}"
+  else
+    echo "  NUDP：每方向严格递增 seq + AES-256-GCM；接收窗口 / 流复用的 window 等参数同上"
+  fi
+  echo "  日志级别：$LOG_LEVEL"
+  local cc avail
+  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+  avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+  echo "  拥塞控制：${cc:-取不到}（可用：${avail:-取不到}）"
+  echo
+  echo "${C_B}分享链接${C_0}${C_D}（链接含密钥 / 证书指纹，注意屏幕保密）${C_0}"
+  local h out n=0
+  while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    if out=$(link_for_host "$h" 2>&1); then
+      echo "  [$h]"
+      echo "$out" | sed 's/^/    /'
+      n=$((n + 1))
+    else
+      warn "地址 $h 生成链接失败：$out"
+    fi
+  done < <(tr ',' '\n' <<<"$HOSTS")
+  [ "$n" -gt 0 ] || warn "没有生成任何链接"
+  echo "  运行 nakisctl link 可打印订阅文本并刷新 $CONF/links.txt 与 $CONF/sub.txt。"
+  echo
+}
+
+do_check() {
+  is_installed || die "还没有安装，请先运行：nakisctl install"
+  load_settings
+  local bad=0 notes=0
+  echo "${C_B}Nakis 体检${C_0}（$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)）"
+  if [ -x "$BIN" ]; then
+    ok "程序：$BIN（$("$BIN" version 2>/dev/null)）"
+  else
+    warn "程序缺失或不可执行：$BIN"
+    return 1
+  fi
+
+  local first_host=${HOSTS%%,*} out=
+  if [ -n "$first_host" ] && out=$(link_for_host "$first_host" 2>&1); then
+    ok "配置：server.json 校验通过，可以生成链接"
+  else
+    warn "配置校验失败：${out:-请检查 $CONF/server.json}"
+    bad=$((bad + 1))
+  fi
+
+  if server_alive; then
+    ok "服务：运行中（$(server_sig 2>/dev/null || echo 未知 PID)）"
+  else
+    warn "服务：没有运行（启动：nakisctl start；日志：nakisctl logs）"
+    bad=$((bad + 1))
+  fi
+  if listening; then
+    ok "端口：$BIND:$PORT 正在监听"
+  else
+    warn "端口：$PORT 没有监听"
+    bad=$((bad + 1))
+  fi
+
+  if [ "$TRANSPORT" = nudp ]; then
+    if validate nudpkey "$NUDP_KEY"; then
+      ok "NUDP：密钥格式有效（指纹 $(hash_hex "$NUDP_KEY" | cut -c1-16)…）"
+    else
+      warn "NUDP：密钥不合法"
+      bad=$((bad + 1))
+    fi
+    if [ -f "$CONF/nudp.key" ]; then
+      local kf mode
+      kf=$(tr -d '\r\n' <"$CONF/nudp.key" 2>/dev/null || true)
+      mode=$(file_mode "$CONF/nudp.key")
+      if [ "$kf" = "$NUDP_KEY" ]; then
+        ok "密钥文件：与配置一致（$CONF/nudp.key，权限 $mode）"
+      else
+        warn "密钥文件与当前配置不一致：$CONF/nudp.key（运行 nakisctl config 重写，或手动更新）"
+        notes=$((notes + 1))
+      fi
+      case "$mode" in 600|400) ;; *) warn "密钥文件权限是 $mode，建议 chmod 600 $CONF/nudp.key"; notes=$((notes + 1)) ;; esac
+    else
+      warn "密钥文件不存在：$CONF/nudp.key"
+      notes=$((notes + 1))
+    fi
+    echo "  提示：NUDP 是 UDP over TCP；防火墙 / 云安全组只需要放行 TCP ${PUBLIC_PORT:-$PORT}"
+  else
+    if [ -r "$CONF/cert.pem" ] && [ -r "$CONF/key.pem" ]; then
+      ok "TLS：证书和私钥存在且可读（模式：$TLS_MODE）"
+    else
+      warn "TLS：缺少 $CONF/cert.pem 或 $CONF/key.pem"
+      bad=$((bad + 1))
+    fi
+    if command -v openssl >/dev/null 2>&1 && [ -r "$CONF/cert.pem" ]; then
+      local subj dates
+      subj=$(cert_field -subject) || true
+      dates=$(cert_field -dates) || true
+      [ -n "$subj" ] && echo "  证书主体：${subj#subject=}"
+      [ -n "$dates" ] && echo "  证书有效期：$(tr '\n' ' ' <<<"$dates")"
+      if ! openssl x509 -in "$CONF/cert.pem" -noout -checkend 0 >/dev/null 2>&1; then
+        warn "证书已经过期；自签模式运行 nakisctl cert，自有证书续期后运行 nakisctl sync-cert"
+        notes=$((notes + 1))
+      elif ! openssl x509 -in "$CONF/cert.pem" -noout -checkend 1209600 >/dev/null 2>&1; then
+        warn "证书将在 14 天内过期；自有证书续期后运行 nakisctl sync-cert"
+        notes=$((notes + 1))
+      fi
+    fi
+    if [ "$TLS_MODE" = self ]; then
+      local cpin lp
+      cpin=$(cert_pin_hex 2>/dev/null || true)
+      lp=$(first_link_pin 2>/dev/null || true)
+      if [ -n "$cpin" ] && [ -n "$lp" ] && [ "$cpin" != "$lp" ]; then
+        warn "links.txt 里的证书指纹与当前 cert.pem 不一致，请运行 nakisctl link 重建链接"
+        notes=$((notes + 1))
+      fi
+    fi
+    if [ "$ECH" = 1 ]; then
+      if [ -r "$CONF/ech_keys.json" ]; then
+        ok "ECH：已启用，外层 SNI=$ECH_PUBLIC（密钥文件可读）"
+      else
+        warn "ECH：已启用但缺少 $CONF/ech_keys.json"
+        bad=$((bad + 1))
+      fi
+    fi
+  fi
+
+  local ip; ip=$(detect_ip)
+  if [ -n "$ip" ]; then
+    if [[ "$HOSTS" =~ ^[0-9.,]+$ ]] && [[ ",$HOSTS," != *",$ip,"* ]]; then
+      warn "配置里的地址（$HOSTS）和本机公网 IP（$ip）不一致；如果不是 NAT / 转发请运行 nakisctl config 修改"
+      notes=$((notes + 1))
+    else
+      ok "公网 IPv4：$ip"
+    fi
+  else
+    say "公网 IPv4：取不到（可能是纯 IPv6 / 网络受限，不影响服务运行）"
+  fi
+
+  if [ "$LAYOUT" = system ]; then
+    local fw=0
+    if command -v ufw >/dev/null 2>&1; then
+      if ufw status 2>/dev/null | grep -q "Status: active"; then
+        fw=1
+        if ufw status 2>/dev/null | grep -Eq "(^|[[:space:]])$PORT(/tcp)?[[:space:]]+ALLOW"; then
+          ok "ufw：已放行 $PORT/tcp"
+        else
+          warn "ufw 已启用，但没看到放行 $PORT/tcp（可运行 nakisctl firewall）"
+          notes=$((notes + 1))
+        fi
+      else
+        say "ufw：未启用"
+      fi
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+      fw=1
+      if firewall-cmd --query-port="$PORT/tcp" >/dev/null 2>&1 || firewall-cmd --permanent --query-port="$PORT/tcp" >/dev/null 2>&1; then
+        ok "firewalld：已放行 $PORT/tcp"
+      else
+        warn "firewalld 已启用，但没有放行 $PORT/tcp（运行 nakisctl firewall）"
+        notes=$((notes + 1))
+      fi
+    fi
+    [ "$fw" = 1 ] || say "本机防火墙：没有检测到已启用的 ufw / firewalld"
+  fi
+  echo "  云服务器还必须到厂商控制台安全组放行 TCP ${PUBLIC_PORT:-$PORT}（NUDP 也是 TCP）"
+
+  local cc avail
+  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+  avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+  if [ "$cc" = bbr ]; then
+    ok "拥塞控制：bbr"
+  elif [ -z "$cc" ]; then
+    say "拥塞控制：取不到（非 Linux 或 sysctl 不可用）"
+  elif [[ " $avail " == *" bbr "* ]]; then
+    warn "拥塞控制：$cc（内核支持 bbr，可运行 nakisctl tune 启用）"
+    notes=$((notes + 1))
+  else
+    warn "拥塞控制：$cc（内核未加载 bbr；可运行 modprobe tcp_bbr 或 nakisctl tune）"
+    notes=$((notes + 1))
+  fi
+
+  local disk mem
+  disk=$(df -Pk "$CONF" 2>/dev/null | awk 'NR==2 {print $4}' || true)
+  if [[ "$disk" =~ ^[0-9]+$ ]]; then
+    if [ "$disk" -lt 131072 ]; then
+      warn "磁盘：$CONF 所在分区只剩 $((disk / 1024)) MB（编译更新建议至少 128 MB）"
+      notes=$((notes + 1))
+    else
+      ok "磁盘：$CONF 所在分区剩余 $((disk / 1024)) MB"
+    fi
+  fi
+  mem=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || true)
+  if [[ "$mem" =~ ^[0-9]+$ ]]; then
+    if [ "$mem" -lt 65536 ]; then
+      warn "内存：可用仅 $((mem / 1024)) MB"
+      notes=$((notes + 1))
+    else
+      ok "内存：可用 $((mem / 1024)) MB"
+    fi
+  fi
   if command -v swapon >/dev/null 2>&1; then
-    echo "Swap："
-    swapon --show 2>/dev/null || echo "  无"
+    if swapon --show 2>/dev/null | grep -q .; then
+      say "Swap：已启用（$(swapon --show --noheadings 2>/dev/null | awk 'NR==1 {print $1" "$3}')）"
+    else
+      say "Swap：无（内存小可运行 nakisctl tune 创建 2G Swap）"
+    fi
   fi
+
+  if [ "$bad" -gt 0 ]; then
+    echo
+    echo "${C_B}最近日志${C_0}："
+    show_log 20
+  fi
+  echo
+  if [ "$bad" -gt 0 ]; then
+    warn "体检发现 $bad 项需要处理"
+    return 1
+  elif [ "$notes" -gt 0 ]; then
+    ok "基础检查通过，另有 $notes 项提示（见上）"
+  else
+    ok "体检全部通过"
+  fi
+  return 0
 }
 
 do_status() {
   is_installed || { echo "未安装"; return 0; }
   load_settings
-  if server_alive; then ok "服务运行中"; else warn "服务没有运行"; fi
+  local pid=
+  pid=$(server_sig 2>/dev/null || true)
+  if server_alive; then ok "服务运行中${pid:+（PID $pid）}"; else warn "服务没有运行（运行 nakisctl start，查看日志：nakisctl logs）"; fi
   echo "  程序版本：$("$BIN" version 2>/dev/null)"
-  echo "  监听：$BIND:$PORT（本机 $(listening && echo 可连接 || echo 连不上)）"
+  echo "  监听：$BIND:$PORT（本机 $(listening && echo 正在监听 || echo 未监听)）  对外端口：${PUBLIC_PORT:-$PORT}"
   if [ "$TRANSPORT" = nudp ]; then
-    echo "  传输：nudp（PSK 认证）"
+    echo "  传输：NUDP（PSK 双向认证 + AES-256-GCM；UDP over TCP，防火墙只需 TCP）"
+    echo "  密钥指纹：$(hash_hex "$NUDP_KEY" | cut -c1-16)…  密钥文件：$CONF/nudp.key（权限 $(file_mode "$CONF/nudp.key")）"
   else
-    echo "  传输：tcp，加密：$TLS_MODE，ECH：$([ "$ECH" = 1 ] && echo "开（$ECH_PUBLIC）" || echo 关)"
+    echo "  传输：TCP / TLS 1.3  加密模式：$TLS_MODE  ECH：$([ "$ECH" = 1 ] && echo "开（$ECH_PUBLIC）" || echo 关)"
+    [ "$TLS_MODE" = self ] && echo "  证书指纹：$(first_link_pin 2>/dev/null || true)"
   fi
-  echo "  地址：$HOSTS    节点名：$NODE_NAME"
-  echo "  uuid：${UUID:0:8}…"
+  echo "  地址：$HOSTS    节点名：$NODE_NAME    uuid：${UUID:0:8}…"
   echo "  配置目录：$CONF"
+  if has_unit; then echo "  日志：journalctl -u $UNIT（或 $CTL logs）"; else echo "  日志：$(log_file)"; fi
+  echo "  菜单：$CTL menu    详细配置：$CTL detail    体检：$CTL check"
   echo
   show_log 8
 }
@@ -778,41 +1268,127 @@ do_uninstall() {
   fi
   rm -f /etc/sysctl.d/99-nakis.conf /etc/sysctl.d/99-nakis-tune.conf 2>/dev/null
   rm -rf "$CONF" "$STATE"
+  [ "$LAYOUT" = user ] && [ -n "$BASE" ] && rm -rf "$SRC"
   rm -f "$BIN" "$CTL"
   [ "$LAYOUT" = system ] && id nakis >/dev/null 2>&1 && userdel nakis >/dev/null 2>&1
   [ "$LAYOUT" = user ] && [ -n "$BASE" ] && rmdir "$BIN_DIR" "$BASE" 2>/dev/null
-  ok "已卸载（Go 工具链保留在 $GO_ROOT，不需要可手动删除）"
+  if [ -d "$GO_ROOT" ]; then
+    ok "已卸载（Go 工具链保留在 $GO_ROOT，不需要可手动删除）"
+  else
+    ok "已卸载"
+  fi
+}
+
+menu_service() {
+  local p
+  while :; do
+    echo
+    echo "${C_B}服务管理${C_0}"
+    echo "  1) 启动        2) 停止        3) 重启"
+    echo "  4) 状态        5) 查看日志    6) 持续跟随日志"
+    echo "  0) 返回"
+    read -r -p "请选择: " p </dev/tty || return 0
+    case "$p" in
+      1) load_settings; svc_start; pause ;;
+      2) svc_stop; ok "已停止"; pause ;;
+      3) load_settings; svc_start; pause ;;
+      4) do_status; pause ;;
+      5) show_log 60; pause ;;
+      6) follow_log ;;
+      0|q|"") return 0 ;;
+      *) warn "请输入菜单里的编号" ;;
+    esac
+  done
+}
+
+menu_security() {
+  local p
+  while :; do
+    echo
+    echo "${C_B}安全与传输${C_0}"
+    echo "  1) 切换传输方式（TCP / NUDP）"
+    echo "  2) 轮换 NUDP 预共享密钥"
+    echo "  3) 重新生成 uuid（所有旧链接失效）"
+    echo "  4) 重新生成自签证书"
+    echo "  5) 重新生成 ECH 密钥"
+    echo "  6) 同步自有证书（续期后）"
+    echo "  0) 返回"
+    read -r -p "请选择: " p </dev/tty || return 0
+    case "$p" in
+      1) do_transport; pause ;;
+      2) yesno "轮换后所有旧链接立刻失效，继续吗？" n && do_rotate_key; pause ;;
+      3) yesno "重新生成后所有旧链接立刻失效，继续吗？" n && do_uuid; pause ;;
+      4) yesno "重新生成后旧链接里的证书指纹失效，继续吗？" n && do_cert; pause ;;
+      5) yesno "重新生成后旧链接里的 ECH 配置失效，继续吗？" n && do_ech; pause ;;
+      6) do_sync_cert; pause ;;
+      0|q|"") return 0 ;;
+      *) warn "请输入菜单里的编号" ;;
+    esac
+  done
+}
+
+menu_client() {
+  local p link out src
+  while :; do
+    echo
+    echo "${C_B}客户端工具${C_0}"
+    echo "  1) 把 nakis:// 链接解析成 client.json"
+    echo "  2) 查看订阅节点（默认读本机 sub.txt）"
+    echo "  3) 从订阅导出某个节点的 client.json"
+    echo "  0) 返回"
+    read -r -p "请选择: " p </dev/tty || return 0
+    case "$p" in
+      1)
+        read -r -p "  粘贴 nakis:// 链接: " link </dev/tty || continue
+        if [ -n "$link" ]; then
+          read -r -p "  保存到哪个文件 [留空=只显示]: " out </dev/tty || continue
+          if [ -n "$out" ]; then do_decode "$link" "$out"; else do_decode "$link"; fi
+        fi
+        pause ;;
+      2)
+        read -r -p "  订阅文件或 URL [留空=本机 sub.txt]: " src </dev/tty || continue
+        if [ -n "$src" ]; then do_nodes "$src"; else do_nodes; fi
+        pause ;;
+      3)
+        read -r -p "  订阅文件或 URL [留空=本机 sub.txt]: " src </dev/tty || continue
+        read -r -p "  节点序号（从 1 开始）: " out </dev/tty || continue
+        if [ -n "$out" ]; then
+          if [ -n "$src" ]; then do_nodes "$src" -n "$out"; else do_nodes -n "$out"; fi
+        fi
+        pause ;;
+      0|q|"") return 0 ;;
+      *) warn "请输入菜单里的编号" ;;
+    esac
+  done
 }
 
 menu() {
   have_tty || die "没有可交互的终端，请直接用命令（nakisctl help）"
   local pick
+  is_installed && load_settings
   while :; do
     echo
-    echo "${C_B}nakis 服务端管理${C_0}"
-    echo "  1) 查看分享链接 / 订阅"
-    echo "  2) 修改配置"
-    echo "  3) 启动   4) 停止   5) 重启"
-    echo "  6) 状态   7) 日志"
-    echo "  8) 更新到最新版"
-    echo "  9) 重新生成 uuid   10) 重新生成证书   11) 重新生成 ECH 密钥"
-    echo "  12) 体检   13) 系统调优（Swap+BBR）   14) 卸载   0) 退出"
+    echo "${C_B}nakis 服务端管理${C_0}${C_D}（$(is_installed && echo "已安装 · 传输 ${TRANSPORT:-?}" || echo 未安装)）${C_0}"
+    echo "  1) 分享链接与订阅       2) 详细配置（安全 / 参数 / 文件）"
+    echo "  3) 体检                 4) 修改配置"
+    echo "  5) 服务管理（启动 / 停止 / 状态 / 日志）"
+    echo "  6) 安全与传输（切换 TCP/NUDP、换密钥、换证）"
+    echo "  7) 客户端工具（解析链接、订阅节点）"
+    echo "  8) 更新到最新版         9) 放行防火墙端口"
+    echo " 10) 系统调优（Swap+BBR） 11) 卸载        0) 退出"
     read -r -p "请选择: " pick </dev/tty || exit 0
     case "$pick" in
       1) show_links; pause ;;
-      2) do_config; pause ;;
-      3) load_settings; svc_start; pause ;;
-      4) svc_stop; ok "已停止"; pause ;;
-      5) load_settings; svc_start; pause ;;
-      6) do_status; pause ;;
-      7) show_log 60; pause ;;
+      2) do_detail; pause ;;
+      3) do_check; pause ;;
+      4) do_config; pause ;;
+      5) menu_service ;;
+      6) menu_security ;;
+      7) menu_client ;;
       8) do_update; pause ;;
-      9) yesno "重新生成后所有旧链接立刻失效，继续吗？" n && do_uuid; pause ;;
-      10) yesno "重新生成后旧链接里的指纹失效，继续吗？" n && do_cert; pause ;;
-      11) yesno "重新生成后旧链接里的 ECH 配置失效，继续吗？" n && do_ech; pause ;;
-      12) do_check; pause ;;
-      13) tune_system; pause ;;
-      14) do_uninstall; pause ;;
+      9) do_firewall; pause ;;
+      10) tune_system; pause ;;
+      11) do_uninstall; pause ;;
       0|q|"") exit 0 ;;
       *) warn "请输入菜单里的编号" ;;
     esac
@@ -831,6 +1407,12 @@ main() {
     install)   do_install ;;
     config)    do_config ;;
     link|links|sub) show_links ;;
+    detail)    do_detail ;;
+    firewall)  do_firewall ;;
+    transport) do_transport "${1:-}" ;;
+    rotate-key) do_rotate_key ;;
+    decode)    do_decode "${1:-}" "${2:-}" ;;
+    nodes)     do_nodes "$@" ;;
     start)     is_installed || die "还没有安装"; load_settings; svc_start ;;
     stop)      svc_stop; ok "已停止" ;;
     restart)   is_installed || die "还没有安装"; load_settings; svc_start ;;
@@ -1013,13 +1595,37 @@ wait_listening() {
 }
 
 open_firewall() {
-  local port=$1
+  local port=$1 did=
   [ "$LAYOUT" = system ] || return 0
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow "$port"/tcp >/dev/null 2>&1 && ok "已在 ufw 放行 $port/tcp"
+  if command -v ufw >/dev/null 2>&1; then
+    if ufw status 2>/dev/null | grep -q "Status: active"; then
+      if ufw allow "$port"/tcp >/dev/null 2>&1; then ok "已在 ufw 放行 $port/tcp"; did=1; fi
+    fi
   fi
   if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="$port"/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 && ok "已在 firewalld 放行 $port/tcp"
+    if firewall-cmd --permanent --add-port="$port"/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
+      ok "已在 firewalld 放行 $port/tcp"; did=1
+    fi
+  fi
+  if [ -z "$did" ]; then
+    say "没有检测到已启用的 ufw / firewalld；如使用云服务器，请在控制台安全组放行 TCP $port"
+  fi
+}
+
+do_firewall() {
+  is_installed || die "还没有安装，请先运行：nakisctl install"
+  load_settings
+  [ "$LAYOUT" = system ] || { warn "普通用户布局不管理系统防火墙；云服务器请在控制台安全组放行 TCP $PORT"; return 0; }
+  open_firewall "$PORT"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw status 2>/dev/null | grep -E "(^|[[:space:]])$PORT(/tcp)?[[:space:]]" || true
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    if firewall-cmd --query-port="$PORT/tcp" >/dev/null 2>&1; then
+      ok "firewalld 已放行 $PORT/tcp"
+    else
+      warn "firewalld 仍未放行 $PORT/tcp，请检查 firewalld 规则"
+    fi
   fi
 }
 
@@ -1034,19 +1640,57 @@ restart_and_report() {
   fi
 }
 
+validate_settings() {
+  local k val
+  for k in HOSTS PORT BIND UUID NODE_NAME TRANSPORT ECH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL; do
+    val=${!k}
+    validate "$(kind_of "$k")" "$val" || die "设置不合法：$k=$val"
+  done
+  [ "$MAX_WINDOW" -ge "$WINDOW" ] || die "设置不合法：MAX_WINDOW（$MAX_WINDOW）必须 >= WINDOW（$WINDOW）"
+  if [ -n "$PUBLIC_PORT" ]; then
+    validate port "$PUBLIC_PORT" || die "设置不合法：PUBLIC_PORT=$PUBLIC_PORT"
+  fi
+  if [ -n "$DOH" ]; then
+    validate doh "$DOH" || die "设置不合法：DOH 必须是逗号分隔的 https:// URL"
+  fi
+  if [ "$ECH" = 1 ]; then
+    validate host "$ECH_PUBLIC" || die "设置不合法：ECH_PUBLIC=$ECH_PUBLIC"
+  fi
+  if [ -n "$SNI" ]; then validate host "$SNI" || die "设置不合法：SNI=$SNI"; fi
+  if [ "$TRANSPORT" = tcp ]; then
+    validate tls "$TLS_MODE" || die "设置不合法：TLS_MODE=$TLS_MODE"
+    validate shape "$SHAPE_UP" || die "设置不合法：SHAPE_UP 格式错误（最多 8 组 [最小,最大]，范围 1..16382，例如 [[120,300]]）"
+    [ "$SEND_TAIL" -le $((SEND_PACK - 1)) ] || die "设置不合法：SEND_TAIL 必须 <= SEND_PACK-1"
+    if [ "$TLS_MODE" = own ]; then
+      validate file "$CERT_SRC" || die "证书文件读不了：${CERT_SRC:-（空）}"
+      validate file "$KEY_SRC" || die "私钥文件读不了：${KEY_SRC:-（空）}"
+    fi
+  else
+    if [ -n "$NUDP_KEY" ]; then validate nudpkey "$NUDP_KEY" || die "NUDP 密钥不合法（需要 32 字节标准 base64）"; fi
+  fi
+}
+
 apply_config() {
   mk_conf_dir
   [ -x "$BIN" ] || die "还没有安装程序，请先运行：nakisctl install"
+  validate_settings
   if [ "$TRANSPORT" = nudp ]; then
     if [ -z "$NUDP_KEY" ]; then
       rm -f "$CONF/nudp.key"
       "$BIN" key -out "$CONF/nudp.key" >/dev/null 2>&1 || die "生成 NUDP 密钥失败"
-      NUDP_KEY=$(cat "$CONF/nudp.key" 2>/dev/null) || die "读取 NUDP 密钥失败"
+      NUDP_KEY=$(tr -d '\r\n' <"$CONF/nudp.key" 2>/dev/null) || die "读取 NUDP 密钥失败"
       validate nudpkey "$NUDP_KEY" || die "生成的 NUDP 密钥不合法"
+      chmod 600 "$CONF/nudp.key" 2>/dev/null || true
+    else
+      validate nudpkey "$NUDP_KEY" || die "NUDP 密钥不合法（需要 32 字节标准 base64）"
+      if ! printf '%s\n' "$NUDP_KEY" | write_file "$CONF/nudp.key" 600; then
+        die "写入 NUDP 密钥文件失败：$CONF/nudp.key"
+      fi
     fi
-    validate nudpkey "$NUDP_KEY" || die "NUDP 密钥不合法（需要 32 字节标准 base64）"
-    chmod 600 "$CONF/nudp.key" 2>/dev/null || true
+    ok "NUDP 密钥已就绪（$CONF/nudp.key，权限 600）"
   else
+    # 切到 TCP 后清掉不再使用的 NUDP 密钥，避免把旧 PSK 留在磁盘上。
+    NUDP_KEY=; rm -f "$CONF/nudp.key" 2>/dev/null || true
     case "$TLS_MODE" in
       self)
         if [ ! -f "$CONF/cert.pem" ] || [ "${FORCE_CERT:-0}" = 1 ] || [ "$(cat "$CONF/cert.hosts" 2>/dev/null)" != "$HOSTS" ] || [ -f "$CONF/.own" ]; then
@@ -1062,62 +1706,113 @@ apply_config() {
   fi
   save_settings || die "保存设置失败"
   render_server_json || die "写入 server.json 失败"
-  ( build_links ) >/dev/null 2>&1 ||
-    warn "配置文件已写入，但生成链接没通过校验（多半是 sni / 证书设置不匹配），请用 nakisctl link 查看详情"
+  local lerr
+  if ! lerr=$(build_links 2>&1); then
+    warn "配置文件已写入，但生成链接没通过校验：$lerr"
+    warn "请用 nakisctl check 或 nakisctl link 查看详情"
+  fi
+}
+
+wiz_field() {
+  local key=$1
+  if [ "$ADVANCED" = 1 ] || ! interactive || env_set "$key"; then
+    shift
+    prompt "$key" "$@"
+  fi
+}
+
+wiz_choose() {
+  local key=$1
+  if [ "$ADVANCED" = 1 ] || ! interactive || env_set "$key"; then
+    shift
+    choose "$key" "$@"
+  fi
 }
 
 wizard() {
   local first=${1:-0} ip
   echo
-  echo "${C_B}—— 基本设置 ——${C_0}（直接回车 = 使用方括号里的值；可选项输入 - 表示清空）"
+  echo "${C_B}—— 基础设置 ——${C_0}"
+  echo "${C_D}直接回车 = 使用方括号里的当前值；可选项输入 - 清空${C_0}"
   if [ -z "$HOSTS" ] && [ -z "${NAKIS_HOSTS:-}${NAKIS_HOST:-}" ]; then
     ip=$(detect_ip); HOSTS=${ip:-}
   fi
-  [ -n "${NAKIS_HOST:-}" ] && [ -z "${NAKIS_HOSTS:-}" ] && NAKIS_HOSTS=$NAKIS_HOST
+  if [ -n "${NAKIS_HOST:-}" ] && [ -z "${NAKIS_HOSTS:-}" ]; then NAKIS_HOSTS=$NAKIS_HOST; fi
   prompt HOSTS "客户端连接用的地址（公网 IP 或域名，多个用逗号隔开，每个出一条链接）"
   [ -n "$HOSTS" ] || die "必须提供服务器地址（NAKIS_HOSTS=ip 或域名）"
   prompt PORT "监听端口"
   prompt NODE_NAME "节点名称（客户端里显示）"
   if [ -z "$UUID" ]; then UUID=$(new_uuid); fi
-  prompt UUID "uuid（回车沿用；想换就粘贴你自己的）"
+  if env_set UUID || [ "$ADVANCED" = 1 ] || ! interactive; then
+    prompt UUID "uuid（回车保持不变；想换就粘贴你自己的）"
+  fi
 
   choose TRANSPORT "传输方式：" \
     "tcp 标准 TCP + TLS（默认，兼容已有客户端）" \
-    "nudp UDP over TCP（PSK 认证，无需证书，所有流量走 TCP）"
+    "nudp UDP over TCP（PSK 双向认证，无需证书；仍是 TCP 端口）"
   if [ "$TRANSPORT" = nudp ]; then
-    prompt NUDP_KEY "NUDP 预共享密钥（留空自动生成；输入 - 重新生成）" opt
-  else
-    choose TLS_MODE "传输加密方式：" \
-      "self 自签证书（推荐，链接里自带证书指纹，无需域名）" \
-      "own 使用你自己的证书（域名 + 受信任证书，如 Let's Encrypt）"
-    if [ "$TLS_MODE" = own ]; then
-      prompt CERT_SRC "证书文件路径（fullchain.pem）"
-      prompt KEY_SRC "私钥文件路径"
+    if [ -z "$NUDP_KEY" ]; then
+      say "NUDP 密钥会自动生成；客户端只需导入链接（链接里已带密钥）。"
+    else
+      say "将保留当前 NUDP 密钥；要换密钥可进入高级设置，或之后运行 nakisctl rotate-key。"
     fi
-    prompt ECH "是否启用 ECH（0 = 不启用，1 = 启用；把真实 SNI 加密，外层只显示一个公共名字）"
-    if [ "$ECH" = 1 ]; then
-      prompt ECH_PUBLIC "ECH 外层 SNI（旁观者看到的名字）"
-    fi
-    prompt SNI "链接里的 sni（留空 = 域名地址用它自己，IP 地址不设）" opt
   fi
-  prompt PUBLIC_PORT "对外端口（和监听端口不同才填，比如做了端口转发；留空 = 同监听端口）" opt
 
   if interactive && [ "$ADVANCED" != 1 ]; then
     echo
-    if yesno "要自定义高级参数吗（监听地址、DOH、限制、窗口、合包 / 整形…）？" n; then ADVANCED=1; fi
+    if yesno "要查看/修改高级参数吗（监听地址、外部端口、DoH、窗口、TLS/ECH/SNI、合包/整形）？" n; then ADVANCED=1; fi
   fi
-  echo
-  echo "${C_B}—— 高级参数 ——${C_0}"
-  prompt BIND "监听地址（0.0.0.0 = 所有 IPv4；:: = 所有地址）" "" adv
-  prompt DOH \"解析目标域名用的 DoH 服务器（逗号分隔 https:// URL，留空 = 内置 DoH）\" opt adv
-  prompt LOG_LEVEL "日志级别（debug / info / warn / error）" "" adv
-  prompt MAX_STREAMS "每条 carrier 最大并发流数" "" adv
-  prompt WINDOW "单流初始窗口字节数" "" adv
-  prompt MAX_WINDOW "单流最大窗口字节数" "" adv
+  if [ "$ADVANCED" = 1 ]; then
+    echo
+    echo "${C_B}—— 高级参数 ——${C_0}${C_D}（直接回车保留当前值）${C_0}"
+  fi
+
+  if [ "$TRANSPORT" = nudp ]; then
+    wiz_field NUDP_KEY "NUDP 预共享密钥（留空自动生成或沿用；输入 - 重新生成）" opt
+    if [ -z "$NUDP_KEY" ] && [ "$ADVANCED" = 1 ]; then
+      say "将自动生成新的 NUDP 密钥"
+    fi
+  else
+    wiz_choose TLS_MODE "传输加密方式：" \
+      "self 自签证书（推荐，链接里自带证书指纹，无需域名）" \
+      "own 使用你自己的证书（域名 + 受信任证书，如 Let's Encrypt）"
+    if [ "$TLS_MODE" = own ]; then
+      echo "  ${C_D}自有证书需要填写文件路径（续期后运行 nakisctl sync-cert）${C_0}"
+      prompt CERT_SRC "证书文件路径（fullchain.pem）"
+      prompt KEY_SRC "私钥文件路径"
+    fi
+    wiz_field ECH "是否启用 ECH（0 = 不启用，1 = 启用；把真实 SNI 加密，外层只显示一个公共名字）"
+    if [ "$ECH" = 1 ] && { [ "$ADVANCED" = 1 ] || ! interactive || env_set ECH_PUBLIC || env_set ECH; }; then
+      prompt ECH_PUBLIC "ECH 外层 SNI（旁观者看到的名字）"
+    fi
+    wiz_field SNI "链接里的 sni（留空 = 域名地址用它自己，IP 地址不设）" opt
+  fi
+  wiz_field PUBLIC_PORT "对外端口（和监听端口不同才填，比如做了端口转发；留空 = 同监听端口）" opt
+  wiz_field BIND "监听地址（0.0.0.0 = 所有 IPv4；:: = 所有地址）"
+  wiz_field DOH "解析目标域名用的 DoH 服务器（逗号分隔 https:// URL，留空 = 内置 DoH）" opt
+  wiz_field LOG_LEVEL "日志级别（debug / info / warn / error）"
+  wiz_field MAX_STREAMS "每条 carrier 最大并发流数（1-8192）"
+  wiz_field WINDOW "单流初始窗口字节数（16384-268435456）"
+  wiz_field MAX_WINDOW "单流最大窗口字节数（必须 >= window，<=268435456）"
   if [ "$TRANSPORT" != nudp ]; then
-    prompt SEND_PACK "聚包批次上限字节数" "" adv
-    prompt SEND_TAIL "尾包合并阈值" "" adv
-    prompt SHAPE_UP "前 8 包长度范围 JSON（如 [[120,300],...]）" opt adv
+    wiz_field SEND_PACK "聚包批次上限字节数（1024-65535）"
+    wiz_field SEND_TAIL "尾包合并阈值（0..send_pack-1）"
+    wiz_field SHAPE_UP "前 8 包长度范围 JSON（如 [[120,300],[600,1200]]；留空 = []）" opt
+  fi
+
+  if [ "$MAX_WINDOW" -lt "$WINDOW" ]; then
+    if [ "$ADVANCED" = 1 ] && interactive && ! env_set MAX_WINDOW && ! env_set WINDOW; then
+      warn "MAX_WINDOW 不能小于 WINDOW"
+      prompt MAX_WINDOW "重新填写最大窗口字节数（必须 >= $WINDOW）"
+    fi
+    [ "$MAX_WINDOW" -ge "$WINDOW" ] || die "设置不合法：MAX_WINDOW 必须 >= WINDOW"
+  fi
+  if [ "$TRANSPORT" != nudp ] && [ "$SEND_TAIL" -gt $((SEND_PACK - 1)) ]; then
+    if [ "$ADVANCED" = 1 ] && interactive && ! env_set SEND_TAIL && ! env_set SEND_PACK; then
+      warn "SEND_TAIL 不能大于 SEND_PACK-1"
+      prompt SEND_TAIL "重新填写尾包阈值（0..$((SEND_PACK - 1))）"
+    fi
+    [ "$SEND_TAIL" -le $((SEND_PACK - 1)) ] || die "设置不合法：SEND_TAIL 必须 <= SEND_PACK-1"
   fi
 }
 

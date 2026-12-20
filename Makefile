@@ -12,13 +12,13 @@ ROOT_DIR  := $(abspath .)
 
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 
-.PHONY: all build release clean install vet
+.PHONY: all build release clean install uninstall vet fmt check
 
 all: build
 
 build:
 	@mkdir -p "$(ROOT_DIR)/$(BIN_DIR)"
-	$(GO) build -C "$(SRC_DIR)" \
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -C "$(SRC_DIR)" \
 		-trimpath \
 		-buildvcs=false \
 		-ldflags "$(LDFLAGS)" \
@@ -26,6 +26,14 @@ build:
 		.
 
 vet:
+	$(GO) vet -C "$(SRC_DIR)" ./...
+
+fmt:
+	cd "$(SRC_DIR)" && gofmt -w .
+
+check:
+	@cd "$(SRC_DIR)" && bad=$$(gofmt -l .); \
+	if [ -n "$$bad" ]; then echo "gofmt needed:"; echo "$$bad"; exit 1; fi
 	$(GO) vet -C "$(SRC_DIR)" ./...
 
 release:
@@ -54,3 +62,6 @@ install: build
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 0755 "$(ROOT_DIR)/$(BIN_DIR)/$(NAME)" \
 		"$(DESTDIR)$(PREFIX)/bin/$(NAME)"
+
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/$(NAME)"

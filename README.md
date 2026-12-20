@@ -16,6 +16,21 @@ curl -fsSL https://raw.githubusercontent.com/n-yarvex/nakis/main/nakis-install.s
 NAKIS_TRANSPORT=nudp NAKIS_YES=1 bash nakis-install.sh
 ```
 
+安装完成后运行 `nakisctl` 进入中文管理菜单；常用命令：
+
+```sh
+nakisctl link          # 重新生成并显示分享链接与订阅
+nakisctl detail        # 查看文件、证书/密钥、传输与流控参数等细节
+nakisctl check         # 完整体检：配置、端口、证书/密钥、防火墙、BBR
+nakisctl transport nudp   # TCP 与 NUDP 互切（NUDP 会自动生成新密钥）
+nakisctl rotate-key    # 轮换 NUDP 密钥
+nakisctl decode 'nakis://...' [client.json]  # 解码链接或生成客户端配置
+nakisctl nodes [sub.txt|URL] [-n 序号]       # 查看/导出订阅节点
+nakisctl help          # 查看全部命令
+```
+
+`NAKIS_ADVANCED=1` 可在安装/配置向导中展开全部高级参数；`nakisctl config` 也可随时调整。高级参数既可用交互向导设置，也可用 `NAKIS_*` 环境变量无人值守指定（见 `nakisctl help`）。
+
 ---
 
 ### 🚀 传输方式
