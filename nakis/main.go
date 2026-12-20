@@ -115,6 +115,9 @@ func runClient(args []string) {
 		cfg = node.Config
 		if *listen != "" {
 			cfg.Listen = config.FixListen(*listen)
+			if err := cfg.Tidy(); err != nil {
+				die(logger, "listen の指定を読めなかったよ", err)
+			}
 		}
 	} else if cfg, err = config.LoadClient(path); err != nil {
 		die(logger, "クライアント設定を読めなかったよ", err)
@@ -125,10 +128,14 @@ func runClient(args []string) {
 		die(logger, "クライアントの準備に失敗したよ", err)
 	}
 	k.Start()
-	if err := k.ServeSOCKS5(ctx, cfg.Listen); err != nil {
-		logger.Error("クライアントが小石につまずいて止まったよ", "err", err)
+	serveErr := k.ServeSOCKS5(ctx, cfg.Listen)
+	if serveErr != nil {
+		logger.Error("クライアントが小石につまずいて止まったよ", "err", serveErr)
 	}
 	k.Shutdown(5 * time.Second)
+	if serveErr != nil {
+		os.Exit(1)
+	}
 	logger.Info("にゃ～クライアントお仕事終わり、また明日ね")
 }
 
@@ -144,8 +151,10 @@ func runServer(args []string) {
 	if err != nil {
 		die(logger, "サーバーの準備に失敗したよ", err)
 	}
-	if err := l.ListenAndServe(ctx); err != nil {
-		logger.Error("サーバーが小石につまずいて止まったよ", "err", err)
+	serveErr := l.ListenAndServe(ctx)
+	if serveErr != nil {
+		logger.Error("サーバーが小石につまずいて止まったよ", "err", serveErr)
+		os.Exit(1)
 	}
 	logger.Info("にゃんこ屋サーバーお仕事おわり、お疲れさま")
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 
 	"github.com/n-yarvex/nakis/internal/protocol"
 )
@@ -26,33 +27,64 @@ var (
 	errProto   = errors.New("socks5: protocol error")
 )
 
+func replyForCode(code byte) []byte {
+	return []byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}
+}
+
+func socksReplyForError(err error) []byte {
+	var mew *protocol.MewError
+	if errors.As(err, &mew) {
+		msg := strings.ToLower(mew.Msg)
+		switch {
+		case strings.Contains(msg, "not allowed") || strings.Contains(msg, "private"):
+			return replyForCode(2)
+		case strings.Contains(msg, "refused"):
+			return replyForCode(5)
+		case strings.Contains(msg, "unreachable") || strings.Contains(msg, "not found") ||
+			strings.Contains(msg, "lookup") || strings.Contains(msg, "timed out") || strings.Contains(msg, "timeout"):
+			return replyForCode(4)
+		}
+	}
+	if errors.Is(err, errProto) {
+		return replyForCode(8)
+	}
+	return replyForCode(1)
+}
+
 func readSocksAddr(c io.Reader, atyp byte) (string, uint16, error) {
-	if atyp == 1 {
+	switch atyp {
+	case 1:
 		var b [4]byte
 		if _, err := io.ReadFull(c, b[:]); err != nil {
 			return "", 0, err
 		}
 		return netip.AddrFrom4(b).String(), 0, nil
-	}
-	if atyp == 4 {
+	case 4:
 		var b [16]byte
 		if _, err := io.ReadFull(c, b[:]); err != nil {
 			return "", 0, err
 		}
 		return netip.AddrFrom16(b).String(), 0, nil
-	}
-	var n [1]byte
-	if _, err := io.ReadFull(c, n[:]); err != nil {
-		return "", 0, err
-	}
-	if n[0] == 0 {
+	case 3:
+		var n [1]byte
+		if _, err := io.ReadFull(c, n[:]); err != nil {
+			return "", 0, err
+		}
+		if n[0] == 0 {
+			return "", 0, errProto
+		}
+		name := make([]byte, n[0])
+		if _, err := io.ReadFull(c, name); err != nil {
+			return "", 0, err
+		}
+		host := string(name)
+		if !protocol.ValidHostname(host) {
+			return "", 0, errProto
+		}
+		return host, 0, nil
+	default:
 		return "", 0, errProto
 	}
-	name := make([]byte, n[0])
-	if _, err := io.ReadFull(c, name); err != nil {
-		return "", 0, err
-	}
-	return string(name), 0, nil
 }
 
 func SocksRequest(c net.Conn) (socksReq, error) {
@@ -88,12 +120,19 @@ func SocksRequest(c net.Conn) (socksReq, error) {
 	if req[0] != 5 {
 		return r, errProto
 	}
+	if req[2] != 0 {
+		_, _ = c.Write(replyBad)
+		return r, errProto
+	}
 	if req[3] != 1 && req[3] != 3 && req[3] != 4 {
 		_, _ = c.Write(replyNoAdr)
 		return r, fmt.Errorf("socks5: address type %d unsupported", req[3])
 	}
 	host, _, err := readSocksAddr(c, req[3])
 	if err != nil {
+		if errors.Is(err, errProto) {
+			_, _ = c.Write(replyNoAdr)
+		}
 		return r, err
 	}
 	var pb [2]byte
@@ -105,6 +144,10 @@ func SocksRequest(c net.Conn) (socksReq, error) {
 		_, _ = c.Write(replyNoCmd)
 		return r, fmt.Errorf("socks5: command %d unsupported", req[1])
 	}
+	if req[1] == 1 && port == 0 {
+		_, _ = c.Write(replyBad)
+		return r, fmt.Errorf("socks5: tcp port 0")
+	}
 	return socksReq{cmd: req[1], host: host, port: port}, nil
 }
 
@@ -113,6 +156,9 @@ func parseSocksUDP(p []byte) (string, uint16, []byte, bool) {
 		return "", 0, nil, false
 	}
 	atyp := p[3]
+	if atyp != 1 && atyp != 3 && atyp != 4 {
+		return "", 0, nil, false
+	}
 	r := bytes.NewReader(p[4:])
 	host, _, err := readSocksAddr(r, atyp)
 	if err != nil {
@@ -123,6 +169,9 @@ func parseSocksUDP(p []byte) (string, uint16, []byte, bool) {
 		return "", 0, nil, false
 	}
 	port := binary.BigEndian.Uint16(pb[:])
+	if port == 0 {
+		return "", 0, nil, false
+	}
 	return host, port, p[len(p)-r.Len():], true
 }
 
@@ -140,10 +189,13 @@ func socksUDPReply(host string, port uint16, data []byte) ([]byte, bool) {
 
 func socksBound(ip net.IP, port int) []byte {
 	var b []byte
-	if v4 := ip.To4(); v4 != nil {
-		b = append([]byte{5, 0, 0, 1}, v4...)
-	} else {
+	switch {
+	case ip.To4() != nil:
+		b = append([]byte{5, 0, 0, 1}, ip.To4()...)
+	case ip.To16() != nil:
 		b = append([]byte{5, 0, 0, 4}, ip.To16()...)
+	default:
+		b = []byte{5, 0, 0, 1, 0, 0, 0, 0}
 	}
 	return binary.BigEndian.AppendUint16(b, uint16(port))
 }

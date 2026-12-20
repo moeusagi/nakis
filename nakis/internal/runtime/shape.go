@@ -29,7 +29,7 @@ const (
 	udpIdleDefault          = 300 * time.Second
 	handshakeSlotLimit      = 128
 	serverHandshakeTimeout  = 10 * time.Second
-	writeTimeoutDefault     = 5 * time.Second
+	writeTimeoutDefault     = 30 * time.Second
 	acquireTimeoutDefault   = 10 * time.Second
 )
 
@@ -88,7 +88,7 @@ func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail 
 		TickMin:          3 * time.Second,
 		ProbeAfter:       keepaliveDefault,
 		SilentPing:       2 * keepaliveDefault,
-		PongTimeout:      4 * time.Second,
+		PongTimeout:      10 * time.Second,
 		HalfCloseTimeout: halfCloseDefault,
 	}
 }

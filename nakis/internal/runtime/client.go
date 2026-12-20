@@ -115,11 +115,13 @@ func (p *furPool) add(c *carrier) bool {
 		_ = c.sess.Close()
 		return false
 	}
+	changed := false
 	dead := p.all[:0]
 	for _, old := range p.all {
 		if old.alive() {
 			dead = append(dead, old)
 		} else {
+			changed = true
 			_ = old.sess.Close()
 		}
 	}
@@ -128,12 +130,16 @@ func (p *furPool) add(c *carrier) bool {
 		for i, old := range p.all {
 			if old.sess.NumStreams() == 0 && old.reserved.Load() == 0 {
 				p.all = append(p.all[:i], p.all[i+1:]...)
+				changed = true
 				_ = old.sess.Close()
 				break
 			}
 		}
 	}
 	if len(p.all) >= p.maxCarriers {
+		if changed {
+			p.notifyLocked()
+		}
 		p.mu.Unlock()
 		_ = c.sess.Close()
 		return false
@@ -216,8 +222,10 @@ func (p *furPool) counts() (total, idle int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	live := p.all[:0]
+	removed := false
 	for _, c := range p.all {
 		if !c.alive() {
+			removed = true
 			_ = c.sess.Close()
 			continue
 		}
@@ -227,6 +235,9 @@ func (p *furPool) counts() (total, idle int) {
 		}
 	}
 	p.all = live
+	if removed {
+		p.notifyLocked()
+	}
 	return len(live), idle
 }
 
@@ -269,6 +280,9 @@ func (p *furPool) sweep(maxAge time.Duration, keepIdle int) {
 		old = drop
 	} else {
 		old = nil
+	}
+	if len(dead)+len(old) > 0 {
+		p.notifyLocked()
 	}
 	p.mu.Unlock()
 	for _, c := range append(dead, old...) {
@@ -336,21 +350,22 @@ type Kitten struct {
 	kick   chan struct{}
 	work   sync.WaitGroup
 
-	mu       sync.Mutex
-	want     int
-	used     int
-	miss     int
-	calm     int
-	fails    int
-	flying   int
-	hold     time.Time
-	hits     uint64
-	misses   uint64
-	tuneNow  atomic.Pointer[tuning]
-	tuneFast tuning
-	tuneMid  tuning
-	tuneSlow tuning
-	tuneLap  int
+	mu        sync.Mutex
+	want      int
+	used      int
+	miss      int
+	calm      int
+	fails     int
+	tuneFails int
+	flying    int
+	hold      time.Time
+	hits      uint64
+	misses    uint64
+	tuneNow   atomic.Pointer[tuning]
+	tuneFast  tuning
+	tuneMid   tuning
+	tuneSlow  tuning
+	tuneLap   int
 
 	smu     sync.Mutex
 	active  map[*sessionRef]struct{}
@@ -532,6 +547,7 @@ func (k *Kitten) spawn() {
 	k.flying--
 	if err != nil {
 		k.fails++
+		k.tuneFails++
 		k.hold = time.Now().Add(500 * time.Millisecond << uint(min(k.fails, 6)))
 	} else {
 		k.fails = 0
@@ -759,8 +775,19 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 		_ = st.Abort()
 		return
 	}
+	_ = rstream.SetDeadline(time.Now().Add(acquireTimeoutDefault))
+	if err := rstream.WaitReply(); err != nil {
+		_ = rstream.SetDeadline(time.Time{})
+		if ctx.Err() == nil {
+			k.logger.Debug("この小包、返事がもらえなかったにゃ", "target", req.host+":"+strconv.Itoa(int(req.port)), "err", err)
+		}
+		abortStream(rstream)
+		_, _ = app.Write(socksReplyForError(err))
+		return
+	}
+	_ = rstream.SetDeadline(time.Time{})
 	if _, err := app.Write(replyOK); err != nil {
-		abortStream(st)
+		abortStream(rstream)
 		return
 	}
 	Relay(app, rstream)
@@ -795,10 +822,22 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 		_, _ = app.Write(replyBad)
 		return
 	}
+	st.SetNoCoalesce(true)
 	if !ref.bind(st) {
 		_ = st.Abort()
 		return
 	}
+	_ = st.SetReadDeadline(time.Now().Add(acquireTimeoutDefault))
+	if err := protocol.ReadReply(st); err != nil {
+		_ = st.SetReadDeadline(time.Time{})
+		if ctx.Err() == nil {
+			k.logger.Debug("UDP の返事がもらえなかったにゃ", "err", err)
+		}
+		_ = st.Abort()
+		_, _ = app.Write(socksReplyForError(err))
+		return
+	}
+	_ = st.SetReadDeadline(time.Time{})
 	if _, err := app.Write(socksBound(local.IP, relay.LocalAddr().(*net.UDPAddr).Port)); err != nil {
 		abortStream(st)
 		return
@@ -1130,6 +1169,7 @@ func (s *scout) race(ctx context.Context, width int) (*carrier, error) {
 	for i := range addrs {
 		r := <-results
 		if r.err == nil {
+			cancel()
 			go s.adoptLosers(results, len(addrs)-i-1, cancel)
 			return r.c, nil
 		}
@@ -1213,8 +1253,10 @@ func (k *Kitten) retune() {
 		return
 	}
 	k.tuneLap = 0
-	fails := k.fails
+	fails := k.tuneFails
+	k.tuneFails = 0
 	hits, misses := k.hits, k.misses
+	k.hits, k.misses = 0, 0
 	k.mu.Unlock()
 	total := int(hits + misses)
 	rate := -1.0
@@ -1238,6 +1280,7 @@ func (k *Kitten) babysit(c *carrier) {
 		case <-k.ctx.Done():
 			return
 		case <-c.sess.Done():
+			k.pool.drop(c)
 			return
 		case <-tk.C:
 			if !c.alive() {

@@ -54,14 +54,22 @@ func Relay(local, remote net.Conn) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := io.Copy(remote, local); err != nil && !errors.Is(err, net.ErrClosed) {
-			finish(err)
+		if _, err := io.Copy(remote, local); err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				finish(nil)
+			} else {
+				finish(err)
+			}
 			return
 		}
 		closeWrite(remote)
 	}()
-	if _, err := io.Copy(local, remote); err != nil && !errors.Is(err, net.ErrClosed) {
-		finish(err)
+	if _, err := io.Copy(local, remote); err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			finish(nil)
+		} else {
+			finish(err)
+		}
 	} else {
 		closeWrite(local)
 	}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -281,7 +282,14 @@ func (r *Resolver) queryType(ctx context.Context, s int, host string, qt dnsmess
 	if err != nil {
 		return nil, 0, "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.servers[s]+"?dns="+base64.RawURLEncoding.EncodeToString(msg), nil)
+	u, err := url.Parse(r.servers[s])
+	if err != nil {
+		return nil, 0, "", err
+	}
+	q := u.Query()
+	q.Set("dns", base64.RawURLEncoding.EncodeToString(msg))
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, 0, "", err
 	}

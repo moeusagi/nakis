@@ -28,7 +28,6 @@ const (
 	forceWait   = 5 * time.Second
 	dialWidth   = 4
 	dialStagger = 120 * time.Millisecond
-	udpDestCap  = 4096
 )
 
 type connMark struct{ busy atomic.Int32 }
@@ -107,9 +106,14 @@ func (l *Lair) untrack(c net.Conn) {
 
 func (l *Lair) Serve(ctx context.Context, ln net.Listener) error {
 	l.logger.Info("玄関で耳を立てて小トンネルを待ってるにゃ", "addr", ln.Addr().String())
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
+		select {
+		case <-ctx.Done():
+			_ = ln.Close()
+		case <-stop:
+		}
 	}()
 	defer l.drainAll()
 	var pause acceptPause
@@ -332,13 +336,21 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 		_ = st.Abort()
 		return
 	}
-	host, port, _, err := protocol.DecodeAddr(st.Addr())
-	if err != nil {
+	host, port, n, err := protocol.DecodeAddr(st.Addr())
+	if err != nil || n != len(st.Addr()) {
 		_, _ = st.Write(protocol.OopsBytes(0, "bad request"))
 		_ = st.CloseWrite()
 		return
 	}
 	if host == protocol.UoTHost {
+		// UoT records must never be coalesced with other streams' data,
+		// even for a rejected request.
+		st.SetNoCoalesce(true)
+		if port != 0 {
+			_, _ = st.Write(protocol.OopsBytes(0, "bad request"))
+			_ = st.CloseWrite()
+			return
+		}
 		l.handleUoT(ctx, st)
 		return
 	}
@@ -408,6 +420,8 @@ func oopsText(err error) string {
 	switch {
 	case errors.Is(err, errPrivate):
 		return "target not allowed"
+	case errors.Is(err, errUoTStreamLimit):
+		return "udp stream limit reached"
 	case errors.As(err, &dns) && dns.IsNotFound:
 		return "name not found"
 	case errors.As(err, &dns):

@@ -3,9 +3,11 @@ package runtime
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/n-yarvex/nakis/internal/nmux"
@@ -17,43 +19,44 @@ const (
 	uotBudget     = 64 << 20
 )
 
+var errUoTStreamLimit = errors.New("udp stream limit reached")
+
+func (l *Lair) reserveUoT() bool {
+	for {
+		cur := l.uotMem.Load()
+		if cur+uotStreamCost > uotBudget {
+			return false
+		}
+		if l.uotMem.CompareAndSwap(cur, cur+uotStreamCost) {
+			return true
+		}
+	}
+}
+
 func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
-	if l.uotMem.Add(uotStreamCost) > uotBudget {
-		l.uotMem.Add(-uotStreamCost)
-		_ = st.Abort()
+	if !l.reserveUoT() {
+		_, _ = st.Write(protocol.OopsBytes(errnoOf(errUoTStreamLimit), oopsText(errUoTStreamLimit)))
+		_ = st.CloseWrite()
 		return
 	}
 	defer l.uotMem.Add(-uotStreamCost)
 	pc, err := net.ListenPacket("udp", ":0")
 	if err != nil {
-		_ = st.Abort()
+		_, _ = st.Write(protocol.OopsBytes(errnoOf(err), oopsText(err)))
+		_ = st.CloseWrite()
 		return
 	}
-	defer pc.Close()
-	var mu sync.Mutex
-	sent := map[netip.AddrPort]struct{}{}
-	note := func(ap netip.AddrPort) {
-		mu.Lock()
-		if len(sent) >= udpDestCap {
-			for k := range sent {
-				delete(sent, k)
-				break
-			}
-		}
-		sent[ap] = struct{}{}
-		mu.Unlock()
+	if _, err := st.Write([]byte{protocol.Cozy}); err != nil {
+		_ = st.Abort()
+		_ = pc.Close()
+		return
 	}
-	allowed := func(ap netip.AddrPort) bool {
-		mu.Lock()
-		_, ok := sent[ap]
-		mu.Unlock()
-		return ok
-	}
+	var started atomic.Bool
 	var wmu sync.Mutex
 	writeRec := func(host string, port uint16, data []byte) error {
 		rec, err := protocol.EncodeUDPRecord(host, port, data)
 		if err != nil {
-			return nil
+			return err
 		}
 		wmu.Lock()
 		_, err = st.Write(rec)
@@ -69,6 +72,12 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 			if err != nil {
 				return
 			}
+			// Full-cone behavior: once the first outbound datagram has created
+			// the NAT mapping, forward replies from any source to this stream.
+			// There is deliberately no destination allowlist.
+			if !started.Load() {
+				continue
+			}
 			ua, ok := from.(*net.UDPAddr)
 			if !ok {
 				continue
@@ -76,9 +85,6 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 			ap := ua.AddrPort()
 			ip := ap.Addr().WithZone("").Unmap()
 			ap = netip.AddrPortFrom(ip, ap.Port())
-			if !allowed(ap) {
-				continue
-			}
 			if err := writeRec(ip.String(), ap.Port(), buf[:n]); err != nil {
 				_ = st.Abort()
 				return
@@ -95,7 +101,9 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 	var rmu sync.Mutex
 	resolved := map[string]netip.Addr{}
 	for {
-		_ = st.SetReadDeadline(time.Now().Add(udpIdleDefault))
+		if err := st.SetReadDeadline(time.Now().Add(udpIdleDefault)); err != nil {
+			return
+		}
 		host, port, data, err := protocol.ReadUDPRecord(br, buf)
 		if err != nil {
 			return
@@ -110,8 +118,13 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 		if blockedAddr(ip) {
 			continue
 		}
-		note(netip.AddrPortFrom(ip, port))
+		// Open the reply gate just before sending: a reply to the first
+		// datagram may arrive on the goroutine before WriteTo returns.
+		wasStarted := started.Swap(true)
 		if _, err := pc.WriteTo(data, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))); err != nil {
+			if !wasStarted {
+				started.Store(false)
+			}
 			continue
 		}
 	}

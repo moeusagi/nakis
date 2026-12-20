@@ -20,12 +20,18 @@ const (
 	maxUrgent     = 1 << 20
 	acceptBacklog = 256
 	dgramBacklog  = 128
-	tickMin       = 10 * time.Second
-	probeAfter    = 10 * time.Second
-	silentPing    = 2 * time.Minute
-	pongTimeout   = 30 * time.Second
-	retireAfter   = time.Minute
-	writeTimeout  = 30 * time.Second
+	// safeInitialCredit is the implicit per-stream credit every peer may use
+	// before the explicit window advertisement arrives. It must never exceed
+	// the smallest receive window an endpoint can configure (config window
+	// minimum is 16 KiB), so sending it early can never overflow the peer.
+	safeInitialCredit = 16 << 10
+	maxStreamWindow   = 1 << 30
+	tickMin           = 10 * time.Second
+	probeAfter        = 10 * time.Second
+	silentPing        = 2 * time.Minute
+	pongTimeout       = 30 * time.Second
+	retireAfter       = time.Minute
+	writeTimeout      = 30 * time.Second
 )
 
 type Options struct {
@@ -60,6 +66,8 @@ type Session struct {
 	tail   *Stream
 	shead  *Stream
 	stail  *Stream
+	fhead  *Stream
+	ftail  *Stream
 	wake   chan struct{}
 
 	rtt           atomic.Int64
@@ -120,10 +128,19 @@ func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Sessio
 		writeTimeout:  defaultDur(o.WriteTimeout, writeTimeout),
 		budget:        o.Budget,
 	}
-	s.windowHint.Store(int64(s.initialWindow))
+	if s.initialWindow < safeInitialCredit {
+		s.initialWindow = safeInitialCredit
+	}
+	if s.initialWindow > maxStreamWindow {
+		s.initialWindow = maxStreamWindow
+	}
 	if s.maxWindow < s.initialWindow {
 		s.maxWindow = s.initialWindow
 	}
+	if s.maxWindow > maxStreamWindow {
+		s.maxWindow = maxStreamWindow
+	}
+	s.windowHint.Store(int64(s.initialWindow))
 	if !client {
 		s.nextID = 2
 	}
@@ -157,7 +174,14 @@ func (s *Session) Open(kind byte, addr []byte) (*Stream, error) {
 	st := newStream(s, id, kind, nil)
 	s.streams[id] = st
 	s.mu.Unlock()
-	s.control(frameOpen, id, []byte{kind}, addr)
+	if err := s.control(frameOpen, id, []byte{kind}, addr); err != nil {
+		st.abort()
+		return nil, err
+	}
+	if err := st.announceWindow(); err != nil {
+		st.abort()
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -230,15 +254,17 @@ func (s *Session) end() {
 	}
 }
 
-func (s *Session) control(typ byte, id uint32, a, b []byte) {
+func (s *Session) control(typ byte, id uint32, a, b []byte) error {
 	s.wmu.Lock()
 	s.urgent = appendFrame(s.urgent, typ, id, a, b)
 	abusive := len(s.urgent) > maxUrgent
 	s.wmu.Unlock()
+	notify(s.wake)
 	if abusive {
 		s.fail(errProtocol)
+		return errProtocol
 	}
-	notify(s.wake)
+	return nil
 }
 
 func (s *Session) datagram(id uint32, p []byte) {
@@ -253,15 +279,55 @@ func (s *Session) datagram(id uint32, p []byte) {
 func (s *Session) schedule(st *Stream) {
 	s.wmu.Lock()
 	if !st.queued {
-		st.mu.Lock()
-		small := st.credit > 0 && len(st.out) > 0 && len(st.out) <= 2048
-		st.mu.Unlock()
-		st.queueSmall = small
-		st.queued = true
-		s.push(st)
+		if st.noCoalesce.Load() {
+			st.queueSmall = false
+			st.queued = true
+			s.pushFast(st)
+		} else {
+			st.mu.Lock()
+			small := st.credit > 0 && len(st.out) > 0 && len(st.out) <= 2048
+			st.mu.Unlock()
+			st.queueSmall = small
+			st.queued = true
+			s.push(st)
+		}
 	}
 	s.wmu.Unlock()
 	notify(s.wake)
+}
+
+func (s *Session) pushFast(st *Stream) {
+	if s.ftail == nil {
+		s.fhead = st
+	} else {
+		s.ftail.next = st
+	}
+	s.ftail = st
+	st.next = nil
+}
+
+func (s *Session) popFast() *Stream {
+	st := s.fhead
+	if st == nil {
+		return nil
+	}
+	s.fhead = st.next
+	if s.fhead == nil {
+		s.ftail = nil
+	}
+	st.next = nil
+	st.queued, st.queueSmall = false, false
+	return st
+}
+
+func (s *Session) fastCount() int {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	n := 0
+	for st := s.fhead; st != nil; st = st.next {
+		n++
+	}
+	return n
 }
 
 func (s *Session) push(st *Stream) {
@@ -375,16 +441,14 @@ func (s *Session) writeChunk(p []byte) error {
 	if c, ok := s.conn.(net.Conn); ok && s.writeTimeout > 0 {
 		timeout := s.writeTimeout
 		if rtt := time.Duration(s.rtt.Load()); rtt > 0 {
-			d := 2 * rtt
-			if d < time.Second {
-				d = time.Second
-			}
-			if d > 5*time.Second {
-				d = 5 * time.Second
-			}
-			if d < timeout {
+			// A write timeout must accommodate the slow uplink, not just
+			// low-latency RTT: never shrink the configured timeout for RTT.
+			if d := 2 * rtt; d > timeout {
 				timeout = d
 			}
+		}
+		if timeout > 2*time.Minute {
+			timeout = 2 * time.Minute
 		}
 		_ = c.SetWriteDeadline(time.Now().Add(timeout))
 		defer c.SetWriteDeadline(time.Time{})
@@ -427,9 +491,38 @@ func (s *Session) writeLoop() {
 			s.wmu.Lock()
 			urgent := len(s.urgent)
 			s.wmu.Unlock()
+			fast := s.fastCount()
 			queued, streams, small := s.scan()
-			if urgent == 0 && queued == 0 {
+			if urgent == 0 && fast == 0 && queued == 0 {
 				break
+			}
+			if fast > 0 {
+				// UoT streams are never coalesced with other streams or other
+				// records. Flush pending control frames by themselves first so
+				// OPEN/WINDOW/FIN ordering is preserved, then write exactly one
+				// mux frame per batch from one no-coalesce stream.
+				if urgent > 0 {
+					buf = s.drainUrgent()
+				} else {
+					buf = s.batchFast(buf[:0])
+				}
+				if len(buf) == 0 {
+					continue
+				}
+				for _, n := range s.agg.Chunks(len(buf)) {
+					if n > len(buf) {
+						n = len(buf)
+					}
+					if n <= 0 {
+						continue
+					}
+					if err := s.writeChunk(buf[:n]); err != nil {
+						s.fail(err)
+						return
+					}
+					buf = buf[n:]
+				}
+				continue
 			}
 			rtt := time.Duration(s.rtt.Load())
 			plan := s.agg.Plan(scheduler.Input{
@@ -451,6 +544,11 @@ func (s *Session) writeLoop() {
 					}
 				}
 			}
+			if s.fastCount() > 0 {
+				// A no-coalesce stream became ready while we were pacing:
+				// send it immediately instead of applying a stale plan.
+				continue
+			}
 			s.wmu.Lock()
 			hasUrgent := len(s.urgent) > 0
 			s.wmu.Unlock()
@@ -463,8 +561,6 @@ func (s *Session) writeLoop() {
 			t0 := time.Now()
 			chunks := s.agg.Chunks(len(buf))
 			off := 0
-			bounds := frameEnds(buf)
-			bi := 0
 			for _, n := range chunks {
 				if n > len(buf)-off {
 					n = len(buf) - off
@@ -478,18 +574,6 @@ func (s *Session) writeLoop() {
 					return
 				}
 				off += n
-				for bi < len(bounds) && bounds[bi] < off {
-					bi++
-				}
-				if bi < len(bounds) && bounds[bi] == off {
-					if u := s.drainUrgent(); len(u) > 0 {
-						if err := s.writeChunk(u); err != nil {
-							s.report(scheduler.Sample{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
-							s.fail(err)
-							return
-						}
-					}
-				}
 			}
 			s.report(scheduler.Sample{Bytes: len(buf), Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: true})
 			if len(buf) == 0 {
@@ -498,6 +582,33 @@ func (s *Session) writeLoop() {
 		}
 		if cap(buf) > 4<<16 {
 			buf = nil
+		}
+	}
+}
+
+func (s *Session) hasUrgent() bool {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return len(s.urgent) > 0
+}
+
+func (s *Session) batchFast(b []byte) []byte {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	for {
+		st := s.popFast()
+		if st == nil {
+			return b
+		}
+		var more bool
+		b, more = st.take(b, maxPayload)
+		if more {
+			st.queueSmall = false
+			st.queued = true
+			s.pushFast(st)
+		}
+		if len(b) > 0 {
+			return b
 		}
 	}
 }
@@ -609,7 +720,7 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 		return nil
 	case frameOpen:
 
-		if s.accepts == nil || id&1 == s.nextID&1 || len(p) == 0 {
+		if s.accepts == nil || id == 0 || id&1 == s.nextID&1 || len(p) == 0 || p[0] > KindExpose {
 			return errProtocol
 		}
 		s.mu.Lock()
@@ -620,6 +731,10 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 		st := newStream(s, id, p[0], append([]byte(nil), p[1:]...))
 		s.streams[id] = st
 		s.mu.Unlock()
+		if err := st.announceWindow(); err != nil {
+			st.abort()
+			return err
+		}
 		select {
 		case s.accepts <- st:
 		default:
@@ -653,7 +768,10 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 			return errProtocol
 		}
 		inc := binary.BigEndian.Uint32(p)
-		if inc > 1<<30 || !st.addCredit(int(inc)) {
+		if inc == 0 || inc > 1<<30 {
+			return errProtocol
+		}
+		if !st.addCredit(int(inc)) {
 			st.refuse()
 		}
 	case frameDgram:
@@ -764,7 +882,13 @@ func (s *Session) RTT() time.Duration { return time.Duration(s.rtt.Load()) }
 
 func (s *Session) Idle() time.Duration { return time.Duration(nanotime() - s.lastRecv.Load()) }
 
-func (s *Session) PingNow() { s.sendPing(nanotime()) }
+func (s *Session) PingNow() {
+	now := nanotime()
+	if s.pinged.Load() > s.lastRecv.Load() {
+		return // already waiting for a pong; do not extend the timeout
+	}
+	s.sendPing(now)
+}
 
 type Info struct {
 	Streams int

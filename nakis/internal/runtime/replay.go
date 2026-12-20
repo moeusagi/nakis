@@ -24,12 +24,14 @@ type replayConn struct {
 
 	wmu sync.Mutex
 	mu  sync.Mutex
+	rmu sync.Mutex
 
 	cur        *nmux.Stream
 	card       *carrier
 	started    bool
 	replayable bool
 	answered   bool
+	replyErr   error
 	writeDone  bool
 	closed     bool
 	buf        []byte
@@ -42,36 +44,88 @@ func newReplayConn(k *Kitten, ctx context.Context, addr []byte, st *nmux.Stream,
 	return &replayConn{k: k, ctx: ctx, addr: addr, cur: st, card: c}
 }
 
-func (c *replayConn) Read(p []byte) (int, error) {
+func (c *replayConn) readReply(s *nmux.Stream) (int, error) {
+	cr := &countReader{r: s}
+	err := protocol.ReadReply(cr)
+	if err != nil {
+		var mew *protocol.MewError
+		if errors.As(err, &mew) {
+			c.mu.Lock()
+			c.answered = true
+			c.replyErr = err
+			c.buf = nil
+			c.mu.Unlock()
+		}
+		return cr.n, err
+	}
+	c.mu.Lock()
+	c.answered = true
+	c.replyErr = nil
+	c.buf = nil
+	c.mu.Unlock()
+	return cr.n, nil
+}
+
+// WaitReply waits for the server's Cozy (or Oops) reply without consuming any
+// payload bytes. Multiple callers and ordinary Reads are serialized by rmu.
+func (c *replayConn) WaitReply() error {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
 	for {
 		c.mu.Lock()
 		s := c.cur
 		done := c.answered
+		replyErr := c.replyErr
+		c.mu.Unlock()
+		if s == nil {
+			return net.ErrClosed
+		}
+		if done {
+			return replyErr
+		}
+		n, err := c.readReply(s)
+		if err == nil {
+			return nil
+		}
+		var mew *protocol.MewError
+		if errors.As(err, &mew) {
+			return err
+		}
+		if n == 0 && c.replay(s, err) {
+			continue
+		}
+		return err
+	}
+}
+
+func (c *replayConn) Read(p []byte) (int, error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	for {
+		c.mu.Lock()
+		s := c.cur
+		done := c.answered
+		replyErr := c.replyErr
 		c.mu.Unlock()
 		if s == nil {
 			return 0, net.ErrClosed
 		}
-		if !done {
-			cr := &countReader{r: s}
-			err := protocol.ReadReply(cr)
+		if done {
+			if replyErr != nil {
+				return 0, replyErr
+			}
+		} else {
+			n, err := c.readReply(s)
 			if err != nil {
 				var mew *protocol.MewError
 				if errors.As(err, &mew) {
-					c.mu.Lock()
-					c.answered = true
-					c.buf = nil
-					c.mu.Unlock()
 					return 0, err
 				}
-				if cr.n == 0 && c.replay(s, err) {
+				if n == 0 && c.replay(s, err) {
 					continue
 				}
 				return 0, err
 			}
-			c.mu.Lock()
-			c.answered = true
-			c.buf = nil
-			c.mu.Unlock()
 		}
 		n, err := s.Read(p)
 		if n > 0 {
@@ -111,6 +165,10 @@ func (c *replayConn) Write(p []byte) (int, error) {
 	if c.closed {
 		c.mu.Unlock()
 		return 0, net.ErrClosed
+	}
+	if c.writeDone {
+		c.mu.Unlock()
+		return 0, io.ErrClosedPipe
 	}
 	if !c.started {
 		c.started = true
@@ -157,7 +215,7 @@ func (c *replayConn) replay(failed *nmux.Stream, cause error) bool {
 
 func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
 	c.mu.Lock()
-	if c.closed || c.answered || !c.replayable || c.replays >= replayMaxTimes {
+	if c.closed || c.answered || c.replays >= replayMaxTimes || (c.started && !c.replayable) {
 		c.mu.Unlock()
 		return false
 	}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,6 +42,8 @@ type Stream struct {
 	queued     bool
 	queueSmall bool
 	next       *Stream
+
+	noCoalesce atomic.Bool
 }
 
 var errWriteClosed = errors.New("mux: write after CloseWrite")
@@ -50,12 +53,35 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	if h := int(s.windowHint.Load()); h > w && h <= s.maxWindow {
 		w = h
 	}
+	if w > s.maxWindow {
+		w = s.maxWindow
+	}
+	if w < safeInitialCredit {
+		w = safeInitialCredit
+	}
 	return &Stream{
 		sess: s, id: id, kind: kind, addr: addr,
-		window: w, credit: w, epoch: time.Now(),
+		// The peer may send up to safeInitialCredit before our explicit
+		// WINDOW advertisement arrives; advertising w-safeInitialCredit
+		// completes exactly w bytes of receive credit.
+		window: w, credit: safeInitialCredit, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
 	}
 }
+
+func (st *Stream) announceWindow() error {
+	st.mu.Lock()
+	inc := st.window - safeInitialCredit
+	st.mu.Unlock()
+	if inc <= 0 {
+		return nil
+	}
+	return st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
+}
+
+// SetNoCoalesce isolates this stream's DATA frames from batching and from
+// scheduler coalescing. It must be set before the first Write on the stream.
+func (st *Stream) SetNoCoalesce(v bool) { st.noCoalesce.Store(v) }
 
 func (st *Stream) Kind() byte   { return st.kind }
 func (st *Stream) Addr() []byte { return st.addr }
@@ -90,14 +116,25 @@ func (st *Stream) Read(p []byte) (int, error) {
 				st.buf = nil
 			}
 			inc := st.consumed(n)
+			finished := st.finishLocked()
 			st.mu.Unlock()
-			if inc > 0 {
+			if finished {
+				st.sess.remove(st.id)
+			}
+			if inc > 0 && !finished {
 				st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
 			}
 			return n, nil
 		}
 		err := st.rerr
+		finished := false
+		if err != nil {
+			finished = st.finishLocked()
+		}
 		st.mu.Unlock()
+		if finished {
+			st.sess.remove(st.id)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -108,7 +145,11 @@ func (st *Stream) Read(p []byte) (int, error) {
 }
 
 func (st *Stream) consumed(n int) int {
-	if st.unacked += n; st.unacked < st.window/4 {
+	threshold := min(st.window/4, safeInitialCredit)
+	if threshold < 1 {
+		threshold = 1
+	}
+	if st.unacked += n; st.unacked < threshold {
 		return 0
 	}
 	inc := st.unacked
@@ -198,16 +239,47 @@ func (st *Stream) CloseWrite() error {
 	}
 	st.werr, st.finSent = errWriteClosed, true
 	done := st.finRecv
-	if !done {
-		st.halfTimer = time.AfterFunc(st.sess.halfClose, func() { _ = st.Close() })
+	finished := false
+	if done {
+		finished = st.finishLocked()
+	} else {
+		st.halfTimer = time.AfterFunc(st.sess.halfClose, func() {
+			st.mu.Lock()
+			if st.closed || st.finRecv {
+				st.mu.Unlock()
+				return
+			}
+			st.mu.Unlock()
+			_ = st.Abort()
+		})
 	}
 	st.mu.Unlock()
 	notify(st.writable)
 	st.sess.control(frameFin, st.id, nil, nil)
-	if done {
+	if finished {
 		st.sess.remove(st.id)
 	}
 	return nil
+}
+
+// finishLocked marks a stream fully closed once both FIN directions have been
+// observed and every byte queued for either direction has been consumed or
+// sent. It releases any charged memory and stops the half-close timer. The
+// caller must hold st.mu and remove the stream from the session outside the
+// lock when it returns true.
+func (st *Stream) finishLocked() bool {
+	if st.closed || !st.finSent || !st.finRecv || st.off < len(st.buf) || len(st.dgrams) > 0 || len(st.out) > 0 {
+		return false
+	}
+	st.closed = true
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
+	st.releaseLocked(st.charged)
+	st.buf = nil
+	st.off = 0
+	return true
 }
 
 func (st *Stream) Close() error {
@@ -223,7 +295,7 @@ func (st *Stream) Close() error {
 	st.buf, st.dgrams = nil, nil
 	st.mu.Unlock()
 	switch {
-	case !graceful:
+	case !graceful && !finSent:
 		st.sess.control(frameReset, st.id, nil, nil)
 	case !finSent:
 		st.sess.control(frameFin, st.id, nil, nil)
@@ -306,10 +378,10 @@ func (st *Stream) receiveFin() {
 	if st.rerr == nil {
 		st.rerr = io.EOF
 	}
-	done := st.finSent
+	finished := st.finishLocked()
 	st.mu.Unlock()
 	notify(st.readable)
-	if done {
+	if finished {
 		st.sess.remove(st.id)
 	}
 }
@@ -319,11 +391,10 @@ func (st *Stream) addCredit(n int) bool {
 		return true
 	}
 	st.mu.Lock()
-	limit := st.sess.maxWindow
-	if limit <= 0 {
-		limit = st.window
-	}
-	if st.credit > limit-n {
+	// Validate only against the protocol hard cap. The sender's local
+	// maxWindow is an unrelated local policy and may be smaller than the
+	// peer's advertised window; using it here spuriously reset the stream.
+	if st.credit > maxStreamWindow-n {
 		st.mu.Unlock()
 		return false
 	}
@@ -338,6 +409,11 @@ func (st *Stream) addCredit(n int) bool {
 
 func (st *Stream) abort() {
 	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return
+	}
+	st.closed = true
 	if st.halfTimer != nil {
 		st.halfTimer.Stop()
 		st.halfTimer = nil
@@ -375,11 +451,22 @@ func (st *Stream) ReadDatagram() ([]byte, error) {
 			st.dgrams[0] = nil
 			st.dgrams = st.dgrams[1:]
 			st.releaseLocked(len(d))
+			finished := st.finishLocked()
 			st.mu.Unlock()
+			if finished {
+				st.sess.remove(st.id)
+			}
 			return d, nil
 		}
 		err := st.rerr
+		finished := false
+		if err != nil {
+			finished = st.finishLocked()
+		}
 		st.mu.Unlock()
+		if finished {
+			st.sess.remove(st.id)
+		}
 		if err != nil {
 			return nil, err
 		}

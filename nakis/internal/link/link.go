@@ -116,8 +116,17 @@ func ParseLink(s string) (Node, error) {
 	if err != nil {
 		return n, fmt.Errorf("bad link: %w", err)
 	}
+	if !strings.EqualFold(u.Scheme, "nakis") {
+		return n, errors.New("not a nakis:// link")
+	}
 	if u.User == nil || u.User.Username() == "" {
 		return n, errors.New("link has no uuid before the @")
+	}
+	if u.Opaque != "" || (u.Path != "" && u.Path != "/") {
+		return n, errors.New("link must not carry a path")
+	}
+	if _, has := u.User.Password(); has {
+		return n, errors.New("link must not carry a password")
 	}
 	if _, err := protocol.ParseUUID(u.User.Username()); err != nil {
 		return n, fmt.Errorf("uuid: %w", err)
@@ -132,17 +141,39 @@ func ParseLink(s string) (Node, error) {
 	if err != nil {
 		return n, fmt.Errorf("bad query: %w", err)
 	}
-	if v := q.Get("v"); v != "" {
-		ver, err := strconv.Atoi(v)
-		if err != nil || ver < 1 || ver > linkVersion {
-			return n, fmt.Errorf("bad link version %q", v)
+	allowed := map[string]bool{"v": true, "sni": true, "pin": true, "ech": true, "alt": true}
+	for k, vals := range q {
+		if !allowed[k] {
+			return n, fmt.Errorf("unknown link parameter %q", k)
 		}
+		if len(vals) != 1 {
+			return n, fmt.Errorf("duplicate link parameter %q", k)
+		}
+	}
+	vs, ok := q["v"]
+	if !ok {
+		return n, errors.New("link version is required")
+	}
+	ver, err := strconv.Atoi(vs[0])
+	if err != nil || ver != linkVersion {
+		return n, fmt.Errorf("unsupported link version %q", vs[0])
 	}
 	c := config.DefaultClient()
 	c.UUID = u.User.Username()
 	c.Server = net.JoinHostPort(u.Hostname(), u.Port())
-	if alt := q.Get("alt"); alt != "" {
-		c.Server += "," + alt
+	if alt, ok := q["alt"]; ok {
+		var alts []string
+		for _, item := range strings.Split(alt[0], ",") {
+			if strings.TrimSpace(item) == "" {
+				return n, errors.New("alt contains an empty server")
+			}
+			srv, err := config.NormServer(item)
+			if err != nil {
+				return n, fmt.Errorf("alt: %w", err)
+			}
+			alts = append(alts, srv)
+		}
+		c.Server += "," + strings.Join(alts, ",")
 	}
 	if c.Server, err = config.NormServers(c.Server); err != nil {
 		return n, err
@@ -241,6 +272,9 @@ func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.C
 		conf, err := base64.StdEncoding.DecodeString(s.ECHKeys[0].Config)
 		if err != nil {
 			return c, fmt.Errorf("ech_keys[0].config: %w", err)
+		}
+		if len(conf) == 0 || len(conf) > 0xffff {
+			return c, errors.New("ech_keys[0].config: empty or too large ECHConfig")
 		}
 		list := binary.BigEndian.AppendUint16(nil, uint16(len(conf)))
 		c.ECHConfig = base64.StdEncoding.EncodeToString(append(list, conf...))

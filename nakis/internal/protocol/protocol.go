@@ -107,9 +107,40 @@ const (
 	atypNm = 3
 )
 
+// ValidHostname reports whether h is a valid ASCII DNS hostname: 1..253
+// bytes, dot-separated labels of 1..63 characters using letters, digits,
+// hyphens or underscores. A single trailing dot is allowed.
+func ValidHostname(h string) bool {
+	if len(h) == 0 || len(h) > 253 {
+		return false
+	}
+	h = strings.TrimSuffix(h, ".")
+	if h == "" {
+		return false
+	}
+	for _, label := range strings.Split(h, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
 func EncodeAddr(host string, port uint16) ([]byte, error) {
-	host = strings.Trim(host, "[]")
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return nil, errors.New("nakis: zoned address not allowed")
+		}
 		ip = ip.Unmap()
 		if ip.Is4() {
 			a := ip.As4()
@@ -124,7 +155,7 @@ func EncodeAddr(host string, port uint16) ([]byte, error) {
 		b = append(b, a[:]...)
 		return binary.BigEndian.AppendUint16(b, port), nil
 	}
-	if host == "" || len(host) > 255 {
+	if !ValidHostname(host) {
 		return nil, errors.New("nakis: bad host")
 	}
 	b := make([]byte, 0, 4+len(host))
@@ -161,13 +192,11 @@ func DecodeAddr(b []byte) (string, uint16, int, error) {
 			return "", 0, 0, errors.New("nakis: short name")
 		}
 		n := int(b[1])
-		if n == 0 || len(b) < 2+n+2 {
+		if n == 0 || n > 253 || len(b) < 2+n+2 {
 			return "", 0, 0, errors.New("nakis: bad name")
 		}
-		for _, c := range b[2 : 2+n] {
-			if c <= 0x20 || c == 0x7f {
-				return "", 0, 0, errors.New("nakis: bad host char")
-			}
+		if !ValidHostname(string(b[2 : 2+n])) {
+			return "", 0, 0, errors.New("nakis: bad host char")
 		}
 		host = string(b[2 : 2+n])
 		off = 2 + n

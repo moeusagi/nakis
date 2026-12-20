@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -140,15 +143,26 @@ func normHost(h string) (string, error) {
 		return a.String(), nil
 	}
 	h = strings.TrimSuffix(h, ".")
-	if h == "" || len(h) > 253 || h[0] == '.' || strings.Contains(h, "..") {
+	if !protocol.ValidHostname(h) {
 		return "", fmt.Errorf("host %q is not a valid name", h)
 	}
-	for _, r := range h {
-		if r <= 0x20 || r == 0x7f || strings.ContainsRune(`/\?#@,[]:"'<>`, r) {
-			return "", fmt.Errorf("host %q is not a valid name", h)
+	return strings.ToLower(h), nil
+}
+
+func normListen(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return fmt.Errorf("listen port %q must be 0-65535", port)
+	}
+	if host != "" {
+		if _, err := normHost(host); err != nil {
+			return err
 		}
 	}
-	return strings.ToLower(h), nil
+	return nil
 }
 
 func normServer(s string) (string, error) {
@@ -206,21 +220,46 @@ func (c *ClientConfig) Tidy() error {
 		}
 	}
 	c.Listen = FixListen(c.Listen)
-	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
+	if err := normListen(c.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if c.SNI == "" && len(c.TLSPins) == 0 {
 		return errors.New("tls needs \"sni\" or \"tls_pins\"")
 	}
+	for i, p := range c.TLSPins {
+		n, err := normalizePin(p)
+		if err != nil {
+			return fmt.Errorf("tls_pins[%d]: %w", i, err)
+		}
+		c.TLSPins[i] = n
+	}
+	if c.ECHConfig != "" {
+		raw, err := base64.StdEncoding.DecodeString(c.ECHConfig)
+		if err != nil || len(raw) == 0 {
+			return fmt.Errorf("ech_config: invalid base64 ECHConfigList")
+		}
+	}
 	if c.ECHConfig != "" && c.SNI == "" {
 		return errors.New("ech needs \"sni\"")
 	}
-	c.MaxCarriers = clampInt(c.MaxCarriers, 1, 256)
-	c.MaxStreams = clampInt(c.MaxStreams, 1, 8192)
-	c.Window = clampInt(c.Window, 16<<10, 256<<20)
-	c.MaxWindow = clampInt(c.MaxWindow, c.Window, 256<<20)
-	c.SendPack = clampInt(c.SendPack, 1024, 65535)
-	c.SendTail = clampInt(c.SendTail, 0, c.SendPack-1)
+	if err := checkRange("max_carriers", c.MaxCarriers, 1, 256); err != nil {
+		return err
+	}
+	if err := checkRange("max_streams", c.MaxStreams, 1, 8192); err != nil {
+		return err
+	}
+	if err := checkRange("window", c.Window, 16<<10, 256<<20); err != nil {
+		return err
+	}
+	if err := checkRange("max_window", c.MaxWindow, c.Window, 256<<20); err != nil {
+		return err
+	}
+	if err := checkRange("send_pack", c.SendPack, 1024, 65535); err != nil {
+		return err
+	}
+	if err := checkRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
+		return err
+	}
 	if err := checkShape(c.ShapeUp); err != nil {
 		return err
 	}
@@ -236,22 +275,47 @@ func (s *ServerConfig) Tidy() error {
 		return fmt.Errorf("uuid: %w", err)
 	}
 	s.Listen = FixListen(s.Listen)
-	if _, _, err := net.SplitHostPort(s.Listen); err != nil {
+	if err := normListen(s.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
+	}
+	if _, port, err := net.SplitHostPort(s.Listen); err == nil {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return fmt.Errorf("listen: port must be 1-65535")
+		}
 	}
 	if _, err := ParseLevel(s.LogLevel); err != nil {
 		return err
 	}
-	s.MaxStreams = clampInt(s.MaxStreams, 1, 8192)
-	s.Window = clampInt(s.Window, 16<<10, 256<<20)
-	s.MaxWindow = clampInt(s.MaxWindow, s.Window, 256<<20)
-	s.SendPack = clampInt(s.SendPack, 1024, 65535)
-	s.SendTail = clampInt(s.SendTail, 0, s.SendPack-1)
+	if err := checkRange("max_streams", s.MaxStreams, 1, 8192); err != nil {
+		return err
+	}
+	if err := checkRange("window", s.Window, 16<<10, 256<<20); err != nil {
+		return err
+	}
+	if err := checkRange("max_window", s.MaxWindow, s.Window, 256<<20); err != nil {
+		return err
+	}
+	if err := checkRange("send_pack", s.SendPack, 1024, 65535); err != nil {
+		return err
+	}
+	if err := checkRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
+		return err
+	}
 	if err := checkShape(s.ShapeUp); err != nil {
 		return err
 	}
 	if err := checkDoH(s.DoH); err != nil {
 		return err
+	}
+	for i, k := range s.ECHKeys {
+		conf, err := base64.StdEncoding.DecodeString(k.Config)
+		if err != nil || len(conf) == 0 {
+			return fmt.Errorf("ech_keys[%d].config: invalid base64", i)
+		}
+		key, err := base64.StdEncoding.DecodeString(k.Key)
+		if err != nil || len(key) == 0 {
+			return fmt.Errorf("ech_keys[%d].key: invalid base64", i)
+		}
 	}
 	if s.TLSCert == "" || s.TLSKey == "" {
 		return errors.New("tls needs tls_cert and tls_key (make them with: nakis cert)")
@@ -274,14 +338,20 @@ func NormServers(list string) (string, error) { return normServers(list) }
 func NormHost(h string) (string, error)       { return normHost(h) }
 func NormServer(s string) (string, error)     { return normServer(s) }
 
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
+func normalizePin(p string) (string, error) {
+	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
+	raw, err := hex.DecodeString(p)
+	if err != nil || len(raw) != 32 {
+		return "", fmt.Errorf("pin %q is not a sha256 hex digest", p)
 	}
-	if v > hi {
-		return hi
+	return p, nil
+}
+
+func checkRange(name string, v, lo, hi int) error {
+	if v < lo || v > hi {
+		return fmt.Errorf("%s must be %d..%d, got %d", name, lo, hi, v)
 	}
-	return v
+	return nil
 }
 
 func checkShape(plan [][2]int) error {
@@ -298,8 +368,21 @@ func checkShape(plan [][2]int) error {
 
 func checkDoH(list []string) error {
 	for _, s := range list {
-		if !strings.HasPrefix(s, "https://") || len(s) <= len("https://") {
-			return errors.New("doh must be https:// URLs")
+		u, err := url.Parse(s)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || strings.TrimSpace(s) != s {
+			return fmt.Errorf("doh %q: must be an https:// URL", s)
+		}
+		if _, err := url.ParseQuery(u.RawQuery); err != nil {
+			return fmt.Errorf("doh %q: invalid query: %w", s, err)
+		}
+		if _, err := normHost(u.Hostname()); err != nil {
+			return fmt.Errorf("doh %q: %w", s, err)
+		}
+		if port := u.Port(); port != "" {
+			n, err := strconv.ParseUint(port, 10, 16)
+			if err != nil || n == 0 {
+				return fmt.Errorf("doh %q: port must be 1-65535", s)
+			}
 		}
 	}
 	return nil
