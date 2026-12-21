@@ -9,8 +9,6 @@ import (
 	"github.com/n-yarvex/nakis/internal/nudp"
 )
 
-// dialNudp opens a full-duplex NUDP carrier (or a paired up/down pair when
-// nudp_split is enabled). All stream traffic is carried by nmux inside NUDP.
 func (s *scout) dialNudp(ctx context.Context, addr string) (*carrier, error) {
 	dial := func(dctx context.Context) (net.Conn, error) {
 		raw, err := s.dialer.DialContext(dctx, "tcp", addr)

@@ -72,9 +72,6 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 			if err != nil {
 				return
 			}
-			// Full-cone behavior: once the first outbound datagram has created
-			// the NAT mapping, forward replies from any source to this stream.
-			// There is deliberately no destination allowlist.
 			if !started.Load() {
 				continue
 			}
@@ -118,8 +115,6 @@ func (l *Lair) handleUoT(ctx context.Context, st *nmux.Stream) {
 		if blockedAddr(ip) {
 			continue
 		}
-		// Open the reply gate just before sending: a reply to the first
-		// datagram may arrive on the goroutine before WriteTo returns.
 		wasStarted := started.Swap(true)
 		if _, err := pc.WriteTo(data, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))); err != nil {
 			if !wasStarted {

@@ -585,8 +585,6 @@ func (k *Kitten) spawn() {
 
 func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 	for {
-		// Capture the change channel before inspecting the pool so a
-		// notification happening after pick/counts cannot be missed.
 		ch := k.pool.waitCh()
 		if c := k.pool.pick(); c != nil {
 			k.mu.Lock()
@@ -616,8 +614,6 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 			}
 			return nil, err
 		}
-		// Reserve before publishing the carrier so pick() cannot hand it to
-		// another caller without accounting for this lease.
 		c.reserved.Add(1)
 		if !k.pool.add(c) {
 			c.reserved.Add(-1)

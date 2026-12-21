@@ -293,8 +293,6 @@ func (c *ClientConfig) Tidy() error {
 		if _, err := nudp.ParseKey(c.NUDPKey); err != nil {
 			return err
 		}
-		// NUDP already provides ordering on its own framing; split mode is a
-		// pair of connections for one logical carrier, not multiple carriers.
 		c.MaxCarriers = 1
 	}
 	if err := checkDoH(c.DoH); err != nil {

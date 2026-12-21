@@ -11,10 +11,6 @@ import (
 	"github.com/n-yarvex/nakis/internal/nudp"
 )
 
-// pendingHalf holds the first half of a split NUDP session until its partner
-// arrives. Only the partner goroutine serves the paired nmux session; this
-// goroutine stays alive (keeping its TCP connection open) until that session
-// ends, then reaps itself.
 type pendingHalf struct {
 	role  nudp.Role
 	hs    *nudp.Handshake
@@ -134,8 +130,6 @@ func (l *Lair) serveNudpHalf(ctx context.Context, mark *connMark, hs *nudp.Hands
 		case <-timer.C:
 		case <-ctx.Done():
 		}
-		// A partner may have paired after the deadline fired. If we are
-		// still the pending half, cancel; otherwise wait for the session.
 		st.mu.Lock()
 		_, stillPending := st.pending[id]
 		if stillPending && st.pending[id] == p {
@@ -157,8 +151,6 @@ func (l *Lair) serveNudpHalf(ctx context.Context, mark *connMark, hs *nudp.Hands
 	}
 	delete(st.pending, id)
 	if _, busy := st.active[id]; busy {
-		// Should be unreachable because pending and active are mutually
-		// exclusive, but never leave the first half waiting forever.
 		existing.err = nudp.ErrProtocol
 		close(existing.ready)
 		st.mu.Unlock()

@@ -13,17 +13,13 @@ import (
 )
 
 const (
-	initialWindow = 1 << 20
-	maxWindow     = 32 << 20
-	batchSize     = 64 << 10
-	dgramQueue    = 64 << 10
-	maxUrgent     = 1 << 20
-	acceptBacklog = 256
-	dgramBacklog  = 128
-	// safeInitialCredit is the implicit per-stream credit every peer may use
-	// before the explicit window advertisement arrives. It must never exceed
-	// the smallest receive window an endpoint can configure (config window
-	// minimum is 16 KiB), so sending it early can never overflow the peer.
+	initialWindow     = 1 << 20
+	maxWindow         = 32 << 20
+	batchSize         = 64 << 10
+	dgramQueue        = 64 << 10
+	maxUrgent         = 1 << 20
+	acceptBacklog     = 256
+	dgramBacklog      = 128
 	safeInitialCredit = 16 << 10
 	maxStreamWindow   = 1 << 30
 	tickMin           = 10 * time.Second
@@ -46,7 +42,7 @@ type Options struct {
 	InitialWindow    int
 	MaxWindow        int
 	Packet           bool
-	RetireAfter      time.Duration // zero keeps the default; negative disables idle retirement
+	RetireAfter      time.Duration
 }
 
 type Session struct {
@@ -458,8 +454,6 @@ func (s *Session) writeChunk(p []byte) error {
 	if c, ok := s.conn.(net.Conn); ok && s.writeTimeout > 0 {
 		timeout := s.writeTimeout
 		if rtt := time.Duration(s.rtt.Load()); rtt > 0 {
-			// A write timeout must accommodate the slow uplink, not just
-			// low-latency RTT: never shrink the configured timeout for RTT.
 			if d := 2 * rtt; d > timeout {
 				timeout = d
 			}
@@ -514,8 +508,6 @@ func (s *Session) writeLoop() {
 				break
 			}
 			if s.packet {
-				// Packet transports carry exactly one mux frame per record,
-				// with no coalescing, shaping or pacing delay.
 				isUrgent := urgent > 0
 				if isUrgent {
 					buf = s.drainUrgent()
@@ -523,9 +515,6 @@ func (s *Session) writeLoop() {
 					buf = s.batchFast(buf[:0])
 				}
 				if len(buf) == 0 {
-					// Packet sessions normally have every stream on the
-					// no-coalesce queue. If a stream ever lands on the regular
-					// queue, still make progress instead of spinning here.
 					buf = s.batch(buf[:0], maxPayload+headerSize, maxPayload)
 					if len(buf) == 0 {
 						break
@@ -556,10 +545,6 @@ func (s *Session) writeLoop() {
 				continue
 			}
 			if fast > 0 {
-				// UoT streams are never coalesced with other streams or other
-				// records. Flush pending control frames by themselves first so
-				// OPEN/WINDOW/FIN ordering is preserved, then write exactly one
-				// mux frame per batch from one no-coalesce stream.
 				if urgent > 0 {
 					buf = s.drainUrgent()
 				} else {
@@ -604,8 +589,6 @@ func (s *Session) writeLoop() {
 				}
 			}
 			if s.fastCount() > 0 {
-				// A no-coalesce stream became ready while we were pacing:
-				// send it immediately instead of applying a stale plan.
 				continue
 			}
 			s.wmu.Lock()
@@ -949,7 +932,7 @@ func (s *Session) Idle() time.Duration { return time.Duration(nanotime() - s.las
 func (s *Session) PingNow() {
 	now := nanotime()
 	if s.pinged.Load() > s.lastRecv.Load() {
-		return // already waiting for a pong; do not extend the timeout
+		return
 	}
 	s.sendPing(now)
 }

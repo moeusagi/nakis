@@ -1,57 +1,5 @@
 #!/usr/bin/env bash
 [ -n "${BASH_VERSION:-}" ] || { echo "请用 bash 运行本脚本：bash $0（Alpine 请先 apk add bash）" >&2; exit 1; }
-# nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// 链接的图形客户端导入）
-#
-# 用法：
-#   bash nakis-install.sh                  没装过就走安装向导，装过就进管理菜单
-#   nakisctl <命令>                         安装后会把自己复制成 nakisctl，之后直接用它
-#   nakisctl                               不带参数：没安装就安装，装过就打开菜单
-#
-# 常用命令：
-#   install      安装 / 重装：拉源码、编译、向导配置、启动服务
-#   config       重新配置（每一项都显示当前值，回车保持不变；高级项可选）
-#   link|links|sub  显示分享链接与订阅文本（nakis://… 与 base64）
-#   detail       查看完整细节：传输、安全、证书 / 密钥指纹、性能参数、文件与端口
-#   status       状态摘要（服务、版本、传输、地址、最近日志）
-#   check        完整体检：配置校验、服务、端口、证书 / 密钥、防火墙、BBR、资源
-#   firewall     尝试在 ufw / firewalld 放行当前 TCP 端口
-#   transport [tcp|nudp]  切换传输方式（不改地址等其它设置；切换后自动重建链接）
-#   decode <LINK> [FILE]  把 nakis:// 链接解析成 client.json（FILE 可保存）
-#   nodes <FILE|URL> [-n N]  查看订阅节点；-n N 输出第 N 个节点的 client.json
-#   rotate-key   重新生成 NUDP 预共享密钥（仅 NUDP 模式；旧链接立刻失效）
-#   timesync     检查并配置系统校时服务（NUDP 依赖服务端时钟；搭建 NUDP 时会自动调用）
-#   start | stop | restart | status
-#   logs [-f]    查看日志，-f 持续跟随
-#   update       拉最新源码并重新编译，保留全部配置
-#   uuid         重新生成 uuid（旧链接立刻失效）
-#   cert         重新生成自签证书（旧链接里的指纹会失效）
-#   ech          重新生成 ECH 密钥
-#   sync-cert    把你自己的证书重新复制进来（续期之后用）
-#   tune         手动执行系统调优（2G Swap + BBR 参数）
-#   uninstall [-y]  卸载（-y 不再确认）
-#   menu         打开管理菜单
-#
-# 无人值守：任何设置项都可以用 NAKIS_<名字> 环境变量给出，环境变量优先且不再询问：
-#   NAKIS_HOSTS=1.2.3.4,vpn.example.com  客户端连接地址（多个用逗号隔开，每个出一条链接）
-#   NAKIS_PORT=8443          监听端口            NAKIS_PUBLIC_PORT=443  对外端口（端口转发时才需要）
-#   NAKIS_BIND=0.0.0.0       监听地址            NAKIS_UUID=<uuid>      不给就随机生成
-#   NAKIS_NODE_NAME=nakis    客户端里显示的节点名
-#   NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP + PSK，搭建时会自动配置校时服务）
-#   NAKIS_NUDP_KEY=<base64>   NUDP 预共享密钥（32 字节标准 base64；不给自动生成）
-#   NAKIS_TLS_MODE=self|own   TCP 加密方式      NAKIS_CERT_SRC=<证书> NAKIS_KEY_SRC=<私钥>
-#   NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
-#   NAKIS_DOH=<https://...>  逗号分隔的自定义 DoH（服务端解析目标域名用；空=内置）
-#   NAKIS_LOG_LEVEL=debug|info|warn|error
-#   NAKIS_MAX_STREAMS=1024   每 carrier 最大并发流
-#   NAKIS_WINDOW=262144      单流初始窗口          NAKIS_MAX_WINDOW=8388608  单流窗口上限
-#   NAKIS_SEND_PACK=32768    聚包批次上限（仅 TCP） NAKIS_SEND_TAIL=512      尾包阈值（仅 TCP）
-#   NAKIS_SHAPE_UP='[[120,300],[600,1200]]'  上行整形范围 JSON（仅 TCP，最多 8 组）
-# 其他：
-#   NAKIS_YES=1          不提问，全部用环境变量 / 当前值 / 默认值
-#   NAKIS_ADVANCED=1     交互时直接进入高级参数（否则先问你是否要调高级项）
-#   NAKIS_REPO / NAKIS_BRANCH / NAKIS_GH_PROXY / NAKIS_GO_VERSION
-#   NAKIS_HOME=<目录>    强制使用「普通用户」布局，全部装进这个目录
-#   NAKIS_TUNE=0         安装时跳过系统调优（默认会做）
 
 set -u
 set -o pipefail
@@ -72,7 +20,6 @@ ok()   { printf '%s\n' "${C_G}✓${C_0} $*"; }
 warn() { printf '%s\n' "${C_Y}!${C_0} $*" >&2; }
 die()  { printf '%s\n' "${C_R}✗ $*${C_0}" >&2; exit 1; }
 
-# ---------------------------------------------------------------- 环境 ----
 
 IS_TERMUX=0
 if [ -n "${TERMUX_VERSION:-}" ] || [[ "${PREFIX:-}" == *com.termux* ]]; then IS_TERMUX=1; fi
@@ -109,7 +56,6 @@ use_systemd() {
   [ "$LAYOUT" = system ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
 }
 
-# ---------------------------------------------------------------- 校验 ----
 
 validate() {
   local kind=$1 v=$2
@@ -165,7 +111,6 @@ validate() {
   esac
 }
 
-# ---------------------------------------------------------------- 设置 ----
 
 KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TRANSPORT NUDP_KEY TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
 
@@ -202,7 +147,6 @@ save_settings() {
   local k
   mk_conf_dir
   {
-    echo "# nakisctl 的设置存档，请用 nakisctl config 修改"
     for k in "${KEYS[@]}"; do printf '%s=%s\n' "$k" "${!k}"; done
   } | write_file "$SETTINGS" 600
 }
@@ -218,7 +162,6 @@ mk_conf_dir() {
   if [ "$LAYOUT" = system ]; then chmod 755 "$STATE"; else chmod 700 "$CONF"; fi
 }
 
-# ---------------------------------------------------------------- 提问 ----
 
 have_tty() { { : </dev/tty; } 2>/dev/null; }
 interactive() { [ "${NAKIS_YES:-}" != 1 ] && have_tty; }
@@ -318,7 +261,6 @@ listening() {
   return 1
 }
 
-# ---------------------------------------------------------------- 依赖 ----
 
 pkg_install() {
   if [ "$IS_TERMUX" = 1 ]; then
@@ -409,7 +351,6 @@ ensure_go() {
   ok "Go 已就绪：$(go env GOVERSION)"
 }
 
-# ---------------------------------------------------------------- 拉取与编译 ----
 
 fetch_source() {
   local url=$REPO_URL
@@ -434,7 +375,6 @@ fetch_source() {
 }
 
 build_binary() {
-  # 源码在 nakis/ 子目录
   local src_dir="$SRC/nakis"
   [ -f "$src_dir/go.mod" ] || die "源码目录里没有 go.mod，仓库结构不对：$src_dir"
   local ver tmpbin
@@ -474,7 +414,6 @@ install_self() {
   return 1
 }
 
-# ---------------------------------------------------------------- 生成材料 ----
 
 new_uuid() {
   local u=
@@ -566,7 +505,6 @@ render_server_json() {
   } | write_file "$CONF/server.json" 640
 }
 
-# ---------------------------------------------------------------- 链接 ----
 
 link_for_host() {
   local h=$1 sni=$SNI name=$NODE_NAME args=()
@@ -619,10 +557,8 @@ show_links() {
   echo
 }
 
-# ---------------------------------------------------------------- 向导 ----
 
 
-# ---------------------------------------------------------------- 系统调优（2G Swap + BBR）----
 
 tune_system() {
   [ "$LAYOUT" = system ] || { warn "系统调优仅支持 root 系统布局，已跳过"; return 0; }
@@ -698,7 +634,6 @@ EOF
   ok "内核参数已应用（拥塞控制：$cc，qdisc：$qdisc）"
 }
 
-# ---------------------------------------------------------------- 校时 ----
 
 timesync_ok() {
   if command -v timedatectl >/dev/null 2>&1; then
@@ -787,7 +722,6 @@ do_timesync() {
   fi
 }
 
-# ---------------------------------------------------------------- 细节工具 ----
 
 hash_hex() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -844,7 +778,6 @@ print_next_steps() {
   echo
 }
 
-# ---------------------------------------------------------------- 流程 ----
 
 is_installed() { [ -x "$BIN" ] && [ -f "$CONF/server.json" ] && [ -f "$SETTINGS" ]; }
 
@@ -852,7 +785,6 @@ check_port_free() {
   local saved=
   saved=$(sed -n 's/^PORT=//p' "$SETTINGS" 2>/dev/null | head -n 1)
   while port_in_use "$PORT"; do
-    # 如果占用者就是当前正在运行的 nakis 且端口没变，重启服务是正常操作。
     if server_alive && [ -n "$saved" ] && [ "$saved" = "$PORT" ]; then
       return 0
     fi
@@ -1063,7 +995,7 @@ do_detail() {
   echo
   echo "${C_B}安全与传输${C_0}"
   if [ "$TRANSPORT" = nudp ]; then
-    echo "  传输：NUDP v1（UDP over TCP 承载 + PSK 双向认证 + AES-256-GCM）"
+    echo "  传输：NUDP（UDP over TCP 承载 + PSK 双向认证 + ChaCha20-Poly1305）"
     echo "  预共享密钥指纹（SHA-256 前 128 位）：$(hash_hex "$NUDP_KEY" | cut -c1-32)…"
     echo "  完整密钥：不显示；文件在 $CONF/nudp.key（权限 $(file_mode "$CONF/nudp.key")，$(file_size "$CONF/nudp.key") 字节）"
     echo "  说明：两端必须使用同一个密钥且客户端支持 NUDP；NUDP 仍使用 TCP 端口，不需要放行 UDP。"
@@ -1343,7 +1275,7 @@ do_status() {
   echo "  程序版本：$("$BIN" version 2>/dev/null)"
   echo "  监听：$BIND:$PORT（本机 $(listening && echo 正在监听 || echo 未监听)）  对外端口：${PUBLIC_PORT:-$PORT}"
   if [ "$TRANSPORT" = nudp ]; then
-    echo "  传输：NUDP（PSK 双向认证 + AES-256-GCM；UDP over TCP，防火墙只需 TCP）"
+    echo "  传输：NUDP（PSK 双向认证 + ChaCha20-Poly1305；UDP over TCP，防火墙只需 TCP）"
     echo "  密钥指纹：$(hash_hex "$NUDP_KEY" | cut -c1-16)…  密钥文件：$CONF/nudp.key（权限 $(file_mode "$CONF/nudp.key")）"
   else
     echo "  传输：TCP / TLS 1.3  加密模式：$TLS_MODE  ECH：$([ "$ECH" = 1 ] && echo "开（$ECH_PUBLIC）" || echo 关)"
@@ -1494,7 +1426,60 @@ menu() {
 }
 
 usage() {
-  sed -n '3,/^$/p' "$SELF" 2>/dev/null | sed '$d' | sed 's/^# \{0,1\}//' || true
+  cat <<'NAKIS_USAGE_EOF'
+nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// 链接的图形客户端导入）
+
+用法：
+  bash nakis-install.sh                  没装过就走安装向导，装过就进管理菜单
+  nakisctl <命令>                         安装后会把自己复制成 nakisctl，之后直接用它
+  nakisctl                               不带参数：没安装就安装，装过就打开菜单
+
+常用命令：
+  install      安装 / 重装：拉源码、编译、向导配置、启动服务
+  config       重新配置（每一项都显示当前值，回车保持不变；高级项可选）
+  link|links|sub  显示分享链接与订阅文本（nakis://… 与 base64）
+  detail       查看完整细节：传输、安全、证书 / 密钥指纹、性能参数、文件与端口
+  status       状态摘要（服务、版本、传输、地址、最近日志）
+  check        完整体检：配置校验、服务、端口、证书 / 密钥、防火墙、BBR、资源
+  firewall     尝试在 ufw / firewalld 放行当前 TCP 端口
+  transport [tcp|nudp]  切换传输方式（不改地址等其它设置；切换后自动重建链接）
+  decode <LINK> [FILE]  把 nakis:// 链接解析成 client.json（FILE 可保存）
+  nodes <FILE|URL> [-n N]  查看订阅节点；-n N 输出第 N 个节点的 client.json
+  rotate-key   重新生成 NUDP 预共享密钥（仅 NUDP 模式；旧链接立刻失效）
+  timesync     检查并配置系统校时服务（NUDP 依赖服务端时钟；搭建 NUDP 时会自动调用）
+  start | stop | restart | status
+  logs [-f]    查看日志，-f 持续跟随
+  update       拉最新源码并重新编译，保留全部配置
+  uuid         重新生成 uuid（旧链接立刻失效）
+  cert         重新生成自签证书（旧链接里的指纹会失效）
+  ech          重新生成 ECH 密钥
+  sync-cert    把你自己的证书重新复制进来（续期之后用）
+  tune         手动执行系统调优（2G Swap + BBR 参数）
+  uninstall [-y]  卸载（-y 不再确认）
+  menu         打开管理菜单
+
+无人值守：任何设置项都可以用 NAKIS_<名字> 环境变量给出，环境变量优先且不再询问：
+  NAKIS_HOSTS=1.2.3.4,vpn.example.com  客户端连接地址（多个用逗号隔开，每个出一条链接）
+  NAKIS_PORT=8443          监听端口            NAKIS_PUBLIC_PORT=443  对外端口（端口转发时才需要）
+  NAKIS_BIND=0.0.0.0       监听地址            NAKIS_UUID=<uuid>      不给就随机生成
+  NAKIS_NODE_NAME=nakis    客户端里显示的节点名
+  NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP + PSK，搭建时会自动配置校时服务）
+  NAKIS_NUDP_KEY=<base64>   NUDP 预共享密钥（32 字节标准 base64；不给自动生成）
+  NAKIS_TLS_MODE=self|own   TCP 加密方式      NAKIS_CERT_SRC=<证书> NAKIS_KEY_SRC=<私钥>
+  NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
+  NAKIS_DOH=<https://...>  逗号分隔的自定义 DoH（服务端解析目标域名用；空=内置）
+  NAKIS_LOG_LEVEL=debug|info|warn|error
+  NAKIS_MAX_STREAMS=1024   每 carrier 最大并发流
+  NAKIS_WINDOW=262144      单流初始窗口          NAKIS_MAX_WINDOW=8388608  单流窗口上限
+  NAKIS_SEND_PACK=32768    聚包批次上限（仅 TCP） NAKIS_SEND_TAIL=512      尾包阈值（仅 TCP）
+  NAKIS_SHAPE_UP='[[120,300],[600,1200]]'  上行整形范围 JSON（仅 TCP，最多 8 组）
+其他：
+  NAKIS_YES=1          不提问，全部用环境变量 / 当前值 / 默认值
+  NAKIS_ADVANCED=1     交互时直接进入高级参数（否则先问你是否要调高级项）
+  NAKIS_REPO / NAKIS_BRANCH / NAKIS_GH_PROXY / NAKIS_GO_VERSION
+  NAKIS_HOME=<目录>    强制使用「普通用户」布局，全部装进这个目录
+  NAKIS_TUNE=0         安装时跳过系统调优（默认会做）
+NAKIS_USAGE_EOF
 }
 
 main() {
@@ -1531,7 +1516,6 @@ main() {
   esac
 }
 
-# ---------------------------------------------------------------- 运行相关 ----
 
 SVC_USER=
 prepare_service_user() {
@@ -1788,7 +1772,6 @@ apply_config() {
     fi
     ok "NUDP 密钥已就绪（$CONF/nudp.key，权限 600）"
   else
-    # 切到 TCP 后清掉不再使用的 NUDP 密钥，避免把旧 PSK 留在磁盘上。
     NUDP_KEY=; rm -f "$CONF/nudp.key" 2>/dev/null || true
     case "$TLS_MODE" in
       self)

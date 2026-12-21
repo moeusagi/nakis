@@ -12,24 +12,15 @@ import (
 	"time"
 )
 
-// DefaultHandshakeTimeout bounds only the handshake. Replay protection is
-// time-based: a handshake is accepted only while its epoch is within
-// epochWindow of the receiver's clock, and the server keeps a small per-boot
-// cache so an identical hello cannot be accepted twice inside that window.
 const DefaultHandshakeTimeout = 10 * time.Second
 
-// timeNow is the clock used for epoch selection and time-window checks. Tests
-// replace it to exercise epoch rollover and stale peers.
 var timeNow = time.Now
 
 type ServerConfig struct {
 	Key     Key
 	UUID    []byte
 	Timeout time.Duration
-	// Replay rejects a session/role pair that was already accepted inside the
-	// cache TTL. Pass nil to disable the in-memory duplicate guard (the epoch
-	// window still applies).
-	Replay *ReplayCache
+	Replay  *ReplayCache
 }
 
 type DialConfig struct {
@@ -39,8 +30,6 @@ type DialConfig struct {
 	Timeout time.Duration
 }
 
-// Handshake holds the result of an authenticated NUDP handshake. It owns the
-// underlying TCP connection until it is turned into a Conn or paired.
 type Handshake struct {
 	role    Role
 	session [sessionSize]byte
@@ -124,8 +113,6 @@ func writeExact(raw net.Conn, src []byte) error {
 	return nil
 }
 
-// Accept authenticates a server-side NUDP handshake. A stale or future epoch
-// and a replayed session are both refused before any reply is written.
 func Accept(ctx context.Context, raw net.Conn, cfg ServerConfig) (*Handshake, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -294,8 +281,6 @@ func clientHandshake(ctx context.Context, raw net.Conn, cfg DialConfig, role Rol
 	}, nil
 }
 
-// Dial opens one full-duplex NUDP connection, or a paired uplink/downlink pair
-// when cfg.Split is set. The dial function is invoked once or twice.
 func Dial(ctx context.Context, dial func(context.Context) (net.Conn, error), cfg DialConfig) (net.Conn, error) {
 	if dial == nil {
 		return nil, errors.New("nudp: nil dialer")
@@ -416,7 +401,6 @@ func dialSplit(ctx context.Context, dial func(context.Context) (net.Conn, error)
 	return conn, nil
 }
 
-// FullConn turns a full-role handshake into a full-duplex net.Conn.
 func (h *Handshake) FullConn() (net.Conn, error) {
 	if h.role != RoleFull {
 		return nil, fmt.Errorf("%w: role %s is not full", ErrProtocol, h.role)
@@ -428,7 +412,6 @@ func (h *Handshake) FullConn() (net.Conn, error) {
 	return newFullConn(h)
 }
 
-// PairClient joins the client's uplink and downlink handshakes.
 func PairClient(up, down *Handshake) (net.Conn, error) {
 	if up == nil || down == nil || !up.client || !down.client || up.role != RoleUp || down.role != RoleDown || up.session != down.session {
 		return nil, ErrProtocol
@@ -440,7 +423,6 @@ func PairClient(up, down *Handshake) (net.Conn, error) {
 	return newPairedConn(up.raw, up.k0, true, down.raw, down.k0, false)
 }
 
-// PairServer joins the server's uplink and downlink handshakes.
 func PairServer(up, down *Handshake) (net.Conn, error) {
 	if up == nil || down == nil || up.client || down.client || up.role != RoleUp || down.role != RoleDown || up.session != down.session {
 		return nil, ErrProtocol

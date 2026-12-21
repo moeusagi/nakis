@@ -17,7 +17,7 @@ import (
 type sender struct {
 	raw   net.Conn
 	k0    [32]byte
-	dir   bool // true = client to server
+	dir   bool
 	epoch uint64
 	ready bool
 	aead  cipher.AEAD
@@ -32,7 +32,7 @@ type sender struct {
 type receiver struct {
 	raw     net.Conn
 	k0      [32]byte
-	dir     bool // direction of the traffic being decoded
+	dir     bool
 	epoch   uint64
 	ready   bool
 	aead    cipher.AEAD
@@ -45,8 +45,6 @@ type receiver struct {
 	mu      sync.Mutex
 }
 
-// Conn is a packet-oriented net.Conn. Every Write becomes exactly one NUDP
-// UoT packet carrying one mux frame; stream semantics come from nmux.
 type Conn struct {
 	sender   *sender
 	receiver *receiver
@@ -116,9 +114,6 @@ func writeAll(w io.Writer, src []byte) error {
 	return nil
 }
 
-// setEpoch rotates the AEAD key and nonce base when the wall-clock epoch
-// changes. The handshake already fixes k0, so both sides derive the same key
-// for every epoch independently.
 func (s *sender) setEpoch(epoch uint64) error {
 	if s.ready && s.epoch == epoch {
 		return nil
@@ -145,8 +140,6 @@ func (r *receiver) setEpoch(epoch uint64) error {
 	return nil
 }
 
-// encode seals one UoT packet: u16 frame length, u64 epoch, u64 sequence,
-// AEAD ciphertext over [1B pad length][payload][random padding].
 func (s *sender) encode(epoch, seq uint64, p []byte) ([]byte, error) {
 	if len(p) == 0 {
 		return nil, fmt.Errorf("%w: empty packet", ErrProtocol)
@@ -210,9 +203,6 @@ func (s *sender) writePacket(p []byte) error {
 	return nil
 }
 
-// decode verifies one packet, advances the expected sequence only after
-// successful authentication and strips the random padding. Any duplicate, gap
-// or reordering fails; an epoch outside the clock window also fails.
 func (r *receiver) decode(frame []byte) ([]byte, error) {
 	if len(frame) < minFrameLen || len(frame) > maxFrameLen {
 		return nil, fmt.Errorf("%w: frame length %d", ErrProtocol, len(frame))

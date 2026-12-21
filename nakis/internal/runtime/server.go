@@ -372,8 +372,6 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 		return
 	}
 	if host == protocol.UoTHost {
-		// UoT records must never be coalesced with other streams' data,
-		// even for a rejected request.
 		st.SetNoCoalesce(true)
 		if port != 0 {
 			_, _ = st.Write(protocol.OopsBytes(0, "bad request"))

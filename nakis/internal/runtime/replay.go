@@ -66,8 +66,6 @@ func (c *replayConn) readReply(s *nmux.Stream) (int, error) {
 	return cr.n, nil
 }
 
-// WaitReply waits for the server's Cozy (or Oops) reply without consuming any
-// payload bytes. Multiple callers and ordinary Reads are serialized by rmu.
 func (c *replayConn) WaitReply() error {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()

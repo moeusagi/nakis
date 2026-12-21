@@ -107,9 +107,6 @@ const (
 	atypNm = 3
 )
 
-// ValidHostname reports whether h is a valid ASCII DNS hostname: 1..253
-// bytes, dot-separated labels of 1..63 characters using letters, digits,
-// hyphens or underscores. A single trailing dot is allowed.
 func ValidHostname(h string) bool {
 	if len(h) == 0 || len(h) > 253 {
 		return false
@@ -293,10 +290,6 @@ func ReadUDPRecord(r io.Reader, buf []byte) (string, uint16, []byte, error) {
 	return host, port, buf[ln:], nil
 }
 
-// UDPRecordReader reads length-prefixed UoT records while preserving any
-// partially consumed header or body across read timeouts. ReadUDPRecord loses
-// that state when io.ReadFull returns an error after consuming bytes, so a
-// caller that retries after a timeout would desynchronize the stream.
 type UDPRecordReader struct {
 	r    io.Reader
 	hdr  [4]byte
@@ -309,8 +302,6 @@ func NewUDPRecordReader(r io.Reader) *UDPRecordReader {
 	return &UDPRecordReader{r: r}
 }
 
-// Read returns the next record. The returned payload aliases buf (when it is
-// large enough) and is only valid until the next Read call.
 func (u *UDPRecordReader) Read(buf []byte) (string, uint16, []byte, error) {
 	for u.hlen < len(u.hdr) {
 		n, err := u.r.Read(u.hdr[u.hlen:])

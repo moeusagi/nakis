@@ -6,7 +6,6 @@ import (
 	"net"
 )
 
-// randomPadLen returns a uniform padding length in [0, max].
 func randomPadLen(max int) int {
 	if max <= 0 {
 		return 0
@@ -14,7 +13,6 @@ func randomPadLen(max int) int {
 	return rand.IntN(max + 1)
 }
 
-// fillRandom fills dst with random bytes from the per-thread CSPRNG.
 func fillRandom(dst []byte) {
 	for len(dst) >= 8 {
 		v := rand.Uint64()
@@ -31,7 +29,6 @@ func fillRandom(dst []byte) {
 	}
 }
 
-// appendPad appends a random-length padding block (length byte + random bytes).
 func appendPad(dst []byte, maxPad int) []byte {
 	n := randomPadLen(maxPad)
 	dst = append(dst, byte(n))
@@ -44,7 +41,6 @@ func appendPad(dst []byte, maxPad int) []byte {
 	return dst
 }
 
-// readPad consumes a padding block written by appendPad.
 func readPad(raw net.Conn, maxPad int) error {
 	var b [1]byte
 	if err := readExact(raw, b[:]); err != nil {

@@ -61,9 +61,6 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	}
 	st := &Stream{
 		sess: s, id: id, kind: kind, addr: addr,
-		// The peer may send up to safeInitialCredit before our explicit
-		// WINDOW advertisement arrives; advertising w-safeInitialCredit
-		// completes exactly w bytes of receive credit.
 		window: w, credit: safeInitialCredit, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
 	}
@@ -83,8 +80,6 @@ func (st *Stream) announceWindow() error {
 	return st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
 }
 
-// SetNoCoalesce isolates this stream's DATA frames from batching and from
-// scheduler coalescing. It must be set before the first Write on the stream.
 func (st *Stream) SetNoCoalesce(v bool) {
 	if st.sess.packet {
 		v = true
@@ -334,11 +329,6 @@ func (st *Stream) abortWith(err error) {
 	st.sess.remove(st.id)
 }
 
-// finishLocked marks a stream fully closed once both FIN directions have been
-// observed and every byte queued for either direction has been consumed or
-// sent. It releases any charged memory and stops the half-close timer. The
-// caller must hold st.mu and remove the stream from the session outside the
-// lock when it returns true.
 func (st *Stream) finishLocked() bool {
 	if st.closed || !st.finSent || !st.finRecv || st.off < len(st.buf) || len(st.dgrams) > 0 || len(st.out) > 0 {
 		return false
@@ -463,9 +453,6 @@ func (st *Stream) addCredit(n int) bool {
 		return true
 	}
 	st.mu.Lock()
-	// Validate only against the protocol hard cap. The sender's local
-	// maxWindow is an unrelated local policy and may be smaller than the
-	// peer's advertised window; using it here spuriously reset the stream.
 	if st.credit > maxStreamWindow-n {
 		st.mu.Unlock()
 		return false
