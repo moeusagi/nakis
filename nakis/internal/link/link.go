@@ -14,23 +14,23 @@ import (
 	"strings"
 
 	"github.com/n-yarvex/nakis/internal/config"
-	"github.com/n-yarvex/nakis/internal/protocol"
+	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/secure"
 )
 
 const (
 	linkScheme  = "nakis://"
-	linkVersion = 3
+	linkVersion = 4
 )
 
-type Node struct {
+type Bud struct {
 	Name   string
-	Config config.ClientConfig
+	Config config.Client
 }
 
-var linkKeys = []string{"v", "transport", "nudp_key", "nudp_split", "sni", "pin", "ech", "alt"}
+var linkBits = []string{"v", "transport", "nudp_split", "sni", "pin", "ech", "alt"}
 
-func escapeValue(s string) string {
+func esc(s string) string {
 	s = url.QueryEscape(s)
 	for _, p := range [][2]string{{"%2C", ","}, {"%3A", ":"}, {"%5B", "["}, {"%5D", "]"}} {
 		s = strings.ReplaceAll(s, p[0], p[1])
@@ -38,18 +38,18 @@ func escapeValue(s string) string {
 	return s
 }
 
-func decodeB64(s string) ([]byte, error) {
+func unb64(s string) ([]byte, error) {
 	s = strings.TrimRight(strings.TrimSpace(s), "=")
 	s = strings.ReplaceAll(s, " ", "+")
 	s = strings.NewReplacer("-", "+", "_", "/").Replace(s)
 	return base64.RawStdEncoding.DecodeString(s)
 }
 
-func FormatLink(c config.ClientConfig, name string) (string, error) {
+func MakeLink(c config.Client, name string) (string, error) {
 	if err := c.Tidy(); err != nil {
 		return "", err
 	}
-	list, err := config.NormServers(c.Server)
+	list, err := config.CleanServers(c.Server)
 	if err != nil {
 		return "", err
 	}
@@ -57,18 +57,17 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	nudpTransport := c.Transport == "nudp"
 	sni := ""
 	if !nudpTransport && c.SNI != "" {
-		if sni, err = config.NormHost(c.SNI); err != nil {
+		if sni, err = config.CleanHost(c.SNI); err != nil {
 			return "", fmt.Errorf("sni: %w", err)
 		}
 	}
-	id, err := protocol.ParseUUID(c.UUID)
+	k, err := paw.Pick(c.Key)
 	if err != nil {
-		return "", fmt.Errorf("uuid: %w", err)
+		return "", fmt.Errorf("key: %w", err)
 	}
 	q := map[string]string{}
 	if nudpTransport {
 		q["transport"] = "nudp"
-		q["nudp_key"] = c.NUDPKey
 		if c.NUDPSplit {
 			q["nudp_split"] = "1"
 		}
@@ -79,7 +78,7 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	if !nudpTransport && len(c.TLSPins) > 0 {
 		pins := make([]string, len(c.TLSPins))
 		for i, p := range c.TLSPins {
-			if pins[i], err = secure.NormalizePin(p); err != nil {
+			if pins[i], err = secure.CleanPin(p); err != nil {
 				return "", err
 			}
 		}
@@ -97,17 +96,17 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	}
 	var b strings.Builder
 	b.WriteString(linkScheme)
-	b.WriteString(fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16]))
+	b.WriteString(k.String())
 	b.WriteByte('@')
 	b.WriteString(servers[0])
 	b.WriteString("?v=")
 	b.WriteString(strconv.Itoa(linkVersion))
-	for _, k := range linkKeys[1:] {
+	for _, k := range linkBits[1:] {
 		if v, ok := q[k]; ok {
 			b.WriteByte('&')
 			b.WriteString(k)
 			b.WriteByte('=')
-			b.WriteString(escapeValue(v))
+			b.WriteString(esc(v))
 		}
 	}
 	if name != "" {
@@ -117,8 +116,8 @@ func FormatLink(c config.ClientConfig, name string) (string, error) {
 	return b.String(), nil
 }
 
-func ParseLink(s string) (Node, error) {
-	var n Node
+func ReadLink(s string) (Bud, error) {
+	var n Bud
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(strings.ToLower(s), linkScheme) {
 		return n, errors.New("not a nakis:// link")
@@ -131,7 +130,7 @@ func ParseLink(s string) (Node, error) {
 		return n, errors.New("not a nakis:// link")
 	}
 	if u.User == nil || u.User.Username() == "" {
-		return n, errors.New("link has no uuid before the @")
+		return n, errors.New("link has no key before the @")
 	}
 	if u.Opaque != "" || (u.Path != "" && u.Path != "/") {
 		return n, errors.New("link must not carry a path")
@@ -139,8 +138,9 @@ func ParseLink(s string) (Node, error) {
 	if _, has := u.User.Password(); has {
 		return n, errors.New("link must not carry a password")
 	}
-	if _, err := protocol.ParseUUID(u.User.Username()); err != nil {
-		return n, fmt.Errorf("uuid: %w", err)
+	key, err := paw.Pick(u.User.Username())
+	if err != nil {
+		return n, fmt.Errorf("key: %w", err)
 	}
 	if u.Hostname() == "" || u.Port() == "" {
 		return n, errors.New("link needs host:port")
@@ -152,7 +152,7 @@ func ParseLink(s string) (Node, error) {
 	if err != nil {
 		return n, fmt.Errorf("bad query: %w", err)
 	}
-	allowed := map[string]bool{"v": true, "transport": true, "nudp_key": true, "nudp_split": true, "sni": true, "pin": true, "ech": true, "alt": true}
+	allowed := map[string]bool{"v": true, "transport": true, "nudp_split": true, "sni": true, "pin": true, "ech": true, "alt": true}
 	for k, vals := range q {
 		if !allowed[k] {
 			return n, fmt.Errorf("unknown link parameter %q", k)
@@ -172,8 +172,8 @@ func ParseLink(s string) (Node, error) {
 	if err != nil || ver != linkVersion {
 		return n, fmt.Errorf("unsupported link version %q", vs[0])
 	}
-	c := config.DefaultClient()
-	c.UUID = u.User.Username()
+	c := config.CozyClient()
+	c.Key = key.String()
 	c.Server = net.JoinHostPort(u.Hostname(), u.Port())
 	if alt, ok := q["alt"]; ok {
 		var alts []string
@@ -181,7 +181,7 @@ func ParseLink(s string) (Node, error) {
 			if strings.TrimSpace(item) == "" {
 				return n, errors.New("alt contains an empty server")
 			}
-			srv, err := config.NormServer(item)
+			srv, err := config.CleanServer(item)
 			if err != nil {
 				return n, fmt.Errorf("alt: %w", err)
 			}
@@ -189,7 +189,7 @@ func ParseLink(s string) (Node, error) {
 		}
 		c.Server += "," + strings.Join(alts, ",")
 	}
-	if c.Server, err = config.NormServers(c.Server); err != nil {
+	if c.Server, err = config.CleanServers(c.Server); err != nil {
 		return n, err
 	}
 	if v := q.Get("transport"); v != "" {
@@ -202,9 +202,6 @@ func ParseLink(s string) (Node, error) {
 			return n, fmt.Errorf("transport: want tcp or nudp, got %q", v)
 		}
 	}
-	if v := q.Get("nudp_key"); v != "" {
-		c.NUDPKey = v
-	}
 	if v := q.Get("nudp_split"); v != "" {
 		switch v {
 		case "1", "true":
@@ -216,13 +213,13 @@ func ParseLink(s string) (Node, error) {
 		}
 	}
 	if v := q.Get("sni"); v != "" {
-		if c.SNI, err = config.NormHost(v); err != nil {
+		if c.SNI, err = config.CleanHost(v); err != nil {
 			return n, fmt.Errorf("sni: %w", err)
 		}
 	}
 	if v := q.Get("pin"); v != "" {
 		for _, item := range strings.Split(v, ",") {
-			norm, err := secure.NormalizePin(item)
+			norm, err := secure.CleanPin(item)
 			if err != nil {
 				return n, err
 			}
@@ -230,7 +227,7 @@ func ParseLink(s string) (Node, error) {
 		}
 	}
 	if v := q.Get("ech"); v != "" {
-		raw, err := decodeB64(v)
+		raw, err := unb64(v)
 		if err != nil || len(raw) < 4 {
 			return n, errors.New("ech is not valid base64")
 		}
@@ -244,15 +241,15 @@ func ParseLink(s string) (Node, error) {
 	return n, nil
 }
 
-func ParseSubscription(body []byte) ([]Node, []error) {
+func ReadSub(body []byte) ([]Bud, []error) {
 	text := strings.TrimSpace(strings.TrimPrefix(string(body), "\xef\xbb\xbf"))
 	if !strings.Contains(strings.ToLower(text), linkScheme) {
 		compact := strings.Join(strings.Fields(text), "")
-		if raw, err := decodeB64(compact); err == nil {
+		if raw, err := unb64(compact); err == nil {
 			text = string(raw)
 		}
 	}
-	var nodes []Node
+	var nodes []Bud
 	var errs []error
 	for i, line := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
 		line = strings.TrimSpace(line)
@@ -262,7 +259,7 @@ func ParseSubscription(body []byte) ([]Node, []error) {
 		if !strings.HasPrefix(strings.ToLower(line), linkScheme) {
 			continue
 		}
-		node, err := ParseLink(line)
+		node, err := ReadLink(line)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("line %d: %w", i+1, err))
 			continue
@@ -272,13 +269,13 @@ func ParseSubscription(body []byte) ([]Node, []error) {
 	return nodes, errs
 }
 
-func EncodeSubscription(links []string) string {
+func MakeSub(links []string) string {
 	return base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n") + "\n"))
 }
 
-func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.ClientConfig, error) {
-	c := config.DefaultClient()
-	c.UUID = s.UUID
+func MakeBud(s config.Server, host, sni string, port int) (config.Client, error) {
+	c := config.CozyClient()
+	c.Key = s.Key
 	if port == 0 {
 		_, p, err := net.SplitHostPort(s.Listen)
 		if err != nil {
@@ -291,7 +288,6 @@ func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.C
 	c.Server = net.JoinHostPort(host, strconv.Itoa(port))
 	if s.Transport == "nudp" {
 		c.Transport = "nudp"
-		c.NUDPKey = s.NUDPKey
 		return c, c.Tidy()
 	}
 	c.SNI = sni
@@ -308,7 +304,7 @@ func LinkFromServer(s config.ServerConfig, host, sni string, port int) (config.C
 		if err != nil {
 			return c, err
 		}
-		c.TLSPins = []string{secure.PinOf(cert)}
+		c.TLSPins = []string{secure.Pin(cert)}
 	}
 	if len(s.ECHKeys) > 0 {
 		conf, err := base64.StdEncoding.DecodeString(s.ECHKeys[0].Config)

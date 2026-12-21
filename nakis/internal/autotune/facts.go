@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-type Estimator struct {
+type Nose struct {
 	mu       sync.Mutex
 	rttLong  time.Duration
 	rttShort time.Duration
@@ -22,7 +22,7 @@ type Estimator struct {
 	samples  int
 }
 
-func (e *Estimator) Observe(s Sample) Facts {
+func (e *Nose) Sniff(s Sample) Notes {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.samples++
@@ -85,7 +85,7 @@ func (e *Estimator) Observe(s Sample) Facts {
 	if !s.Now.IsZero() {
 		e.last = s.Now
 	}
-	return Facts{
+	return Notes{
 		RTT: e.rttLong, RTTShort: e.rttShort, RTTVar: e.rttVar, RTTMin: e.rttMin,
 		Queue: e.queue, Goodput: e.goodput, Stall: e.stall, Small: e.small,
 		Timeout: e.timeout, Failures: e.failures, Successes: e.success,
@@ -93,9 +93,9 @@ func (e *Estimator) Observe(s Sample) Facts {
 	}
 }
 
-func (e *Estimator) Reset() {
+func (e *Nose) Reset() {
 	e.mu.Lock()
-	*e = Estimator{}
+	*e = Nose{}
 	e.mu.Unlock()
 }
 

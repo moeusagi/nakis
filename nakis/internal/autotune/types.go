@@ -54,7 +54,7 @@ type Sample struct {
 	Now        time.Time
 }
 
-type Facts struct {
+type Notes struct {
 	RTT        time.Duration
 	RTTShort   time.Duration
 	RTTVar     time.Duration
@@ -70,7 +70,7 @@ type Facts struct {
 	At         time.Time
 }
 
-type Bounds struct {
+type Limits struct {
 	BatchMin  int
 	BatchMax  int
 	FrameMin  int
@@ -82,7 +82,7 @@ type Bounds struct {
 	StreamMax int
 }
 
-type Decision struct {
+type Verdict struct {
 	Batch      int
 	Frame      int
 	Delay      time.Duration
@@ -94,11 +94,11 @@ type Decision struct {
 	Probe      bool
 }
 
-func DefaultBounds() Bounds {
-	return BoundsFor(20<<10, 256<<10, 8<<20, 1024)
+func HomeLimits() Limits {
+	return LimitsFor(20<<10, 256<<10, 8<<20, 1024)
 }
 
-func BoundsFor(pack, window, maxWindow, maxStreams int) Bounds {
+func LimitsFor(pack, window, maxWindow, maxStreams int) Limits {
 	if pack <= 0 {
 		pack = 20 << 10
 	}
@@ -141,7 +141,7 @@ func BoundsFor(pack, window, maxWindow, maxStreams int) Bounds {
 	if maxStreams < 1 {
 		maxStreams = 1
 	}
-	return Bounds{
+	return Limits{
 		BatchMin:  floor,
 		BatchMax:  pack,
 		FrameMin:  frameMin,

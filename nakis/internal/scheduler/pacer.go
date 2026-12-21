@@ -8,19 +8,19 @@ import (
 
 type Pacer struct {
 	mu       sync.Mutex
-	ctrl     *controller
+	ctrl     *brain
 	lastSend time.Time
 }
 
-func New() *Pacer {
-	return &Pacer{ctrl: newController(DefaultOptions())}
+func Wake() *Pacer {
+	return &Pacer{ctrl: newBrain(HomeTune())}
 }
 
-func NewWith(o Options) *Pacer {
-	return &Pacer{ctrl: newController(o)}
+func WakeWith(o Tune) *Pacer {
+	return &Pacer{ctrl: newBrain(o)}
 }
 
-func (p *Pacer) Plan(in Input) Plan {
+func (p *Pacer) Idea(in Ask) Idea {
 	p.mu.Lock()
 	if in.Now.IsZero() {
 		in.Now = time.Now()
@@ -35,7 +35,7 @@ func (p *Pacer) Plan(in Input) Plan {
 	return p.ctrl.plan(in)
 }
 
-func (p *Pacer) Report(s Sample) {
+func (p *Pacer) Report(s Whiff) {
 	if s.At.IsZero() {
 		s.At = time.Now()
 	}
@@ -46,20 +46,20 @@ func (p *Pacer) Report(s Sample) {
 }
 
 func (p *Pacer) Flush(bytes int, took time.Duration, queued int) {
-	p.Report(Sample{Bytes: bytes, Took: took, Queued: queued, Success: true})
+	p.Report(Whiff{Bytes: bytes, Took: took, Queued: queued, Success: true})
 }
 
-func (p *Pacer) Stat() Stat {
+func (p *Pacer) Tally() Tally {
 	s := p.ctrl.snapshot()
-	return Stat{
-		Mode: s.mode, Batch: s.batch, Frame: s.frame, Delay: s.delay, Window: s.window,
+	return Tally{
+		Mood: s.mode, Batch: s.batch, Frame: s.frame, Delay: s.delay, Window: s.window,
 		Flushes: s.flushes, Bytes: s.bytes, Frames: s.frames, Stalls: s.stalls,
 		Small: s.small, UrgentHits: s.urgentHits, RTT: s.rtt, RTTMin: s.rttMin,
 		RTTVar: s.rttVar, Queue: s.queue, Goodput: s.goodput,
 	}
 }
 
-func (p *Pacer) Mode() Mode { return p.ctrl.snapshot().mode }
+func (p *Pacer) Mood() Mood { return p.ctrl.snapshot().mode }
 
 func (p *Pacer) Window() int { return p.ctrl.snapshot().window }
 

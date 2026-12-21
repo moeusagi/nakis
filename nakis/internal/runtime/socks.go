@@ -78,7 +78,7 @@ func readSocksAddr(c io.Reader, atyp byte) (string, uint16, error) {
 			return "", 0, err
 		}
 		host := string(name)
-		if !protocol.ValidHostname(host) {
+		if !protocol.GoodName(host) {
 			return "", 0, errProto
 		}
 		return host, 0, nil
@@ -176,7 +176,7 @@ func parseSocksUDP(p []byte) (string, uint16, []byte, bool) {
 }
 
 func socksUDPReply(host string, port uint16, data []byte) ([]byte, bool) {
-	a, err := protocol.EncodeAddr(host, port)
+	a, err := protocol.PackAddr(host, port)
 	if err != nil {
 		return nil, false
 	}

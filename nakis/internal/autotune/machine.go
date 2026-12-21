@@ -5,63 +5,63 @@ import (
 	"time"
 )
 
-type Machine struct {
+type Tuner struct {
 	mu        sync.Mutex
-	facts     Estimator
-	bounds    Bounds
+	facts     Nose
+	bounds    Limits
 	state     State
 	since     time.Time
 	hold      time.Duration
-	last      Facts
+	last      Notes
 	batch     int
 	frame     int
 	delay     time.Duration
 	window    int
 	decisions uint64
 	switches  uint64
-	events    []Event
+	events    []Blink
 }
 
-type Event struct {
+type Blink struct {
 	At     time.Time
 	From   State
 	To     State
 	Reason string
 }
 
-func New(b Bounds) *Machine {
+func NewTuner(b Limits) *Tuner {
 	if b.BatchMin <= 0 {
-		b = DefaultBounds()
+		b = HomeLimits()
 	}
-	return &Machine{
+	return &Tuner{
 		bounds: b,
 		state:  Warmup,
 		since:  time.Now(),
-		batch:  clampInt((b.BatchMin+b.BatchMax)/2, b.BatchMin, b.BatchMax),
-		frame:  clampInt((b.FrameMin+b.FrameMax)/2, b.FrameMin, b.FrameMax),
+		batch:  squash((b.BatchMin+b.BatchMax)/2, b.BatchMin, b.BatchMax),
+		frame:  squash((b.FrameMin+b.FrameMax)/2, b.FrameMin, b.FrameMax),
 		delay:  b.DelayMin * 2,
 		window: b.WindowMin * 2,
 	}
 }
 
-func (m *Machine) Observe(s Sample) Decision {
-	f := m.facts.Observe(s)
+func (m *Tuner) Sniff(s Sample) Verdict {
+	f := m.facts.Sniff(s)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.last = f
-	m.maybeSwitch(f, s)
-	next := m.target(f, s)
-	m.blend(next)
+	m.maybeTurn(f, s)
+	next := m.goal(f, s)
+	m.mix(next)
 	m.decisions++
-	return m.snapshot()
+	return m.peek()
 }
 
-func (m *Machine) maybeSwitch(f Facts, s Sample) {
+func (m *Tuner) maybeTurn(f Notes, s Sample) {
 	now := s.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
-	want, reason := m.pick(f, s)
+	want, reason := m.choose(f, s)
 	if want == m.state {
 		m.hold = 0
 		return
@@ -80,7 +80,7 @@ func (m *Machine) maybeSwitch(f Facts, s Sample) {
 	if m.hold < time.Duration(minHold) || (minAge > 0 && now.Sub(m.since) < minAge) {
 		return
 	}
-	m.events = append(m.events, Event{At: now, From: m.state, To: want, Reason: reason})
+	m.events = append(m.events, Blink{At: now, From: m.state, To: want, Reason: reason})
 	if len(m.events) > 32 {
 		m.events = m.events[len(m.events)-32:]
 	}
@@ -90,7 +90,7 @@ func (m *Machine) maybeSwitch(f Facts, s Sample) {
 	m.hold = 0
 }
 
-func (m *Machine) pick(f Facts, s Sample) (State, string) {
+func (m *Tuner) choose(f Notes, s Sample) (State, string) {
 	if m.state == Probe && f.Timeout < 0.12 && f.Stall < 0.12 {
 		return Recover, "recovering"
 	}
@@ -119,12 +119,12 @@ func (m *Machine) pick(f Facts, s Sample) (State, string) {
 	}
 }
 
-type target struct {
+type goal struct {
 	batch, frame, window int
 	delay                time.Duration
 }
 
-func clampFloat(v, lo, hi float64) float64 {
+func squish(v, lo, hi float64) float64 {
 	if v < lo {
 		return lo
 	}
@@ -134,7 +134,7 @@ func clampFloat(v, lo, hi float64) float64 {
 	return v
 }
 
-func (m *Machine) target(f Facts, s Sample) target {
+func (m *Tuner) goal(f Notes, s Sample) goal {
 	b := m.bounds
 	rtt := f.RTT
 	if rtt <= 0 {
@@ -144,23 +144,23 @@ func (m *Machine) target(f Facts, s Sample) target {
 	if rtt > 0 {
 		qr := float64(f.Queue) / float64(rtt)
 		if qr > 0.35 {
-			c = max(c, clampFloat((qr-0.35)/1.15, 0, 1))
+			c = max(c, squish((qr-0.35)/1.15, 0, 1))
 		}
 	}
 	if f.Stall > 0.05 {
-		c = max(c, clampFloat((f.Stall-0.05)/0.35, 0, 1))
+		c = max(c, squish((f.Stall-0.05)/0.35, 0, 1))
 	}
 	if f.Timeout > 0 {
-		c = max(c, clampFloat(f.Timeout*1.8, 0, 1))
+		c = max(c, squish(f.Timeout*1.8, 0, 1))
 	}
 	if f.Failures > 0 {
 		c = max(c, 0.75)
 	}
 	baseMax := float64(b.BatchMax)
 	baseMin := float64(b.BatchMin)
-	qFill := clampFloat(float64(s.QueueBytes)/baseMax, 0, 1)
+	qFill := squish(float64(s.QueueBytes)/baseMax, 0, 1)
 	bdp := f.Goodput * rtt.Seconds()
-	bdpFill := clampFloat(bdp/baseMax, 0, 1)
+	bdpFill := squish(bdp/baseMax, 0, 1)
 	demand := max(qFill, bdpFill)
 	small := f.Small
 	if s.Small > 0 {
@@ -170,7 +170,7 @@ func (m *Machine) target(f Facts, s Sample) target {
 	if interactive {
 		demand *= 0.35
 	}
-	ratio := clampFloat(0.12+demand*(1-0.7*c), 0, 1)
+	ratio := squish(0.12+demand*(1-0.7*c), 0, 1)
 	if c < 0.08 && s.QueueBytes >= int(baseMax*0.75) {
 		ratio = 1
 	}
@@ -193,7 +193,7 @@ func (m *Machine) target(f Facts, s Sample) target {
 		streams = streamLimit
 	}
 	frameSpan := float64(b.FrameMax - b.FrameMin)
-	frameRatio := clampFloat(float64(batch)/baseMax/clampFloat(float64(streams)/4, 1, 8), 0, 1)
+	frameRatio := squish(float64(batch)/baseMax/squish(float64(streams)/4, 1, 8), 0, 1)
 	frame := b.FrameMin + int(frameSpan*frameRatio)
 	if interactive && streams > 1 && frame > b.FrameMin*2 {
 		frame = b.FrameMin * 2
@@ -212,13 +212,13 @@ func (m *Machine) target(f Facts, s Sample) target {
 	if c > 0.6 || f.Failures > 0 || f.Timeout > 0.25 {
 		delayF = float64(b.DelayMin)
 	}
-	delay := clampDur(time.Duration(delayF), b.DelayMin, b.DelayMax)
+	delay := tuck(time.Duration(delayF), b.DelayMin, b.DelayMax)
 	winSpan := float64(b.WindowMax - b.WindowMin)
 	winRatio := 0.0
 	if winSpan > 0 {
 		winNeed := bdp*1.2 - float64(b.WindowMin)
 		if winNeed > 0 {
-			winRatio = clampFloat(winNeed/winSpan, 0, 1)
+			winRatio = squish(winNeed/winSpan, 0, 1)
 		}
 	}
 	winRatio *= 1 - 0.75*c
@@ -232,10 +232,10 @@ func (m *Machine) target(f Facts, s Sample) target {
 	if win > b.WindowMax {
 		win = b.WindowMax
 	}
-	return target{batch: batch, frame: frame, window: win, delay: delay}
+	return goal{batch: batch, frame: frame, window: win, delay: delay}
 }
 
-func (m *Machine) blend(t target) {
+func (m *Tuner) mix(t goal) {
 	num, den := 1, 2
 	shrinking := t.batch < m.batch || t.frame < m.frame || t.delay < m.delay || t.window < m.window
 	switch {
@@ -287,7 +287,7 @@ func blendFrac64(old, cur int64, num, den int) int64 {
 	return old + d
 }
 
-func clampInt(v, lo, hi int) int {
+func squash(v, lo, hi int) int {
 	if v < lo {
 		return lo
 	}
@@ -297,45 +297,45 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-func (m *Machine) snapshot() Decision {
+func (m *Tuner) peek() Verdict {
 	reason := ""
 	if len(m.events) > 0 {
 		reason = m.events[len(m.events)-1].Reason
 	}
-	return Decision{
+	return Verdict{
 		Batch: m.batch, Frame: m.frame, Delay: m.delay, Window: m.window,
 		State: m.state, Reason: reason, Confidence: 0.8,
 		Hold: time.Since(m.since), Probe: m.state == Probe || m.state == Blackout,
 	}
 }
 
-func (m *Machine) State() State {
+func (m *Tuner) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.state
 }
 
-func (m *Machine) Facts() Facts {
+func (m *Tuner) Notes() Notes {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.last
 }
 
-func (m *Machine) Events() []Event {
+func (m *Tuner) Events() []Blink {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]Event, len(m.events))
+	out := make([]Blink, len(m.events))
 	copy(out, m.events)
 	return out
 }
 
-func (m *Machine) Recovery() bool {
+func (m *Tuner) Recovery() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.state == Recover || m.state == Probe
 }
 
-func clampDur(v, lo, hi time.Duration) time.Duration {
+func tuck(v, lo, hi time.Duration) time.Duration {
 	if v < lo {
 		return lo
 	}

@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-type Stream struct {
-	sess *Session
+type Wisp struct {
+	sess *Den
 	id   uint32
 	kind byte
 	addr []byte
@@ -41,14 +41,14 @@ type Stream struct {
 	wlock      sync.Mutex
 	queued     bool
 	queueSmall bool
-	next       *Stream
+	next       *Wisp
 
 	noCoalesce atomic.Bool
 }
 
 var errWriteClosed = errors.New("mux: write after CloseWrite")
 
-func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
+func newWisp(s *Den, id uint32, kind byte, addr []byte) *Wisp {
 	w := s.initialWindow
 	if h := int(s.windowHint.Load()); h > w && h <= s.maxWindow {
 		w = h
@@ -59,7 +59,7 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	if w < safeInitialCredit {
 		w = safeInitialCredit
 	}
-	st := &Stream{
+	st := &Wisp{
 		sess: s, id: id, kind: kind, addr: addr,
 		window: w, credit: safeInitialCredit, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
@@ -70,7 +70,7 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	return st
 }
 
-func (st *Stream) announceWindow() error {
+func (st *Wisp) announceWindow() error {
 	st.mu.Lock()
 	inc := st.window - safeInitialCredit
 	st.mu.Unlock()
@@ -80,15 +80,15 @@ func (st *Stream) announceWindow() error {
 	return st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
 }
 
-func (st *Stream) SetNoCoalesce(v bool) {
+func (st *Wisp) NoCuddle(v bool) {
 	if st.sess.packet {
 		v = true
 	}
 	st.noCoalesce.Store(v)
 }
 
-func (st *Stream) Kind() byte   { return st.kind }
-func (st *Stream) Addr() []byte { return st.addr }
+func (st *Wisp) Kind() byte   { return st.kind }
+func (st *Wisp) Addr() []byte { return st.addr }
 
 func notify(c chan struct{}) {
 	select {
@@ -97,7 +97,7 @@ func notify(c chan struct{}) {
 	}
 }
 
-func (st *Stream) wait(c chan struct{}, d *deadline) error {
+func (st *Wisp) wait(c chan struct{}, d *deadline) error {
 	select {
 	case <-c:
 		return nil
@@ -108,7 +108,10 @@ func (st *Stream) wait(c chan struct{}, d *deadline) error {
 	}
 }
 
-func (st *Stream) Read(p []byte) (int, error) {
+func (st *Wisp) Read(p []byte) (int, error) {
+	if st.kind != KindFlow {
+		return 0, errKind
+	}
 	for {
 		st.mu.Lock()
 		if st.off < len(st.buf) {
@@ -148,7 +151,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 }
 
-func (st *Stream) consumed(n int) int {
+func (st *Wisp) consumed(n int) int {
 	threshold := min(st.window/4, safeInitialCredit)
 	if threshold < 1 {
 		threshold = 1
@@ -174,7 +177,10 @@ func (st *Stream) consumed(n int) int {
 	return inc
 }
 
-func (st *Stream) Write(p []byte) (int, error) {
+func (st *Wisp) Write(p []byte) (int, error) {
+	if st.kind != KindFlow {
+		return 0, errKind
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -229,7 +235,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 	}
 }
 
-func (st *Stream) finishWriteLocked() {
+func (st *Wisp) finishWriteLocked() {
 	if st.halfTimer != nil {
 		st.halfTimer.Stop()
 		st.halfTimer = nil
@@ -237,7 +243,7 @@ func (st *Stream) finishWriteLocked() {
 	st.out = nil
 }
 
-func (st *Stream) take(b []byte, frame int) ([]byte, bool) {
+func (st *Wisp) take(b []byte, frame int) ([]byte, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if frame <= 0 || frame > maxPayload {
@@ -256,7 +262,10 @@ func (st *Stream) take(b []byte, frame int) ([]byte, bool) {
 	return b, st.credit > 0
 }
 
-func (st *Stream) CloseWrite() error {
+func (st *Wisp) CloseWrite() error {
+	if st.kind != KindFlow {
+		return errKind
+	}
 	st.wlock.Lock()
 	defer st.wlock.Unlock()
 	st.mu.Lock()
@@ -313,7 +322,7 @@ func (st *Stream) CloseWrite() error {
 	return nil
 }
 
-func (st *Stream) abortWith(err error) {
+func (st *Wisp) abortWith(err error) {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
@@ -329,7 +338,7 @@ func (st *Stream) abortWith(err error) {
 	st.sess.remove(st.id)
 }
 
-func (st *Stream) finishLocked() bool {
+func (st *Wisp) finishLocked() bool {
 	if st.closed || !st.finSent || !st.finRecv || st.off < len(st.buf) || len(st.dgrams) > 0 || len(st.out) > 0 {
 		return false
 	}
@@ -344,7 +353,7 @@ func (st *Stream) finishLocked() bool {
 	return true
 }
 
-func (st *Stream) Close() error {
+func (st *Wisp) Close() error {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
@@ -366,7 +375,7 @@ func (st *Stream) Close() error {
 	return nil
 }
 
-func (st *Stream) end(err error) {
+func (st *Wisp) end(err error) {
 	if st.rerr == nil {
 		st.rerr = err
 	}
@@ -382,7 +391,7 @@ func (st *Stream) end(err error) {
 	notify(st.writable)
 }
 
-func (st *Stream) chargeLocked(n int) bool {
+func (st *Wisp) chargeLocked(n int) bool {
 	if n <= 0 {
 		return true
 	}
@@ -393,7 +402,7 @@ func (st *Stream) chargeLocked(n int) bool {
 	return true
 }
 
-func (st *Stream) releaseLocked(n int) {
+func (st *Wisp) releaseLocked(n int) {
 	if n <= 0 {
 		return
 	}
@@ -409,7 +418,7 @@ func (st *Stream) releaseLocked(n int) {
 	st.charged -= n
 }
 
-func (st *Stream) receive(p []byte) error {
+func (st *Wisp) receive(p []byte) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
@@ -430,7 +439,7 @@ func (st *Stream) receive(p []byte) error {
 	return nil
 }
 
-func (st *Stream) receiveFin() {
+func (st *Wisp) receiveFin() {
 	st.mu.Lock()
 	st.finRecv = true
 	if st.halfTimer != nil {
@@ -448,7 +457,7 @@ func (st *Stream) receiveFin() {
 	}
 }
 
-func (st *Stream) addCredit(n int) bool {
+func (st *Wisp) addCredit(n int) bool {
 	if n <= 0 {
 		return true
 	}
@@ -466,7 +475,7 @@ func (st *Stream) addCredit(n int) bool {
 	return true
 }
 
-func (st *Stream) abort() {
+func (st *Wisp) abort() {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
@@ -482,12 +491,12 @@ func (st *Stream) abort() {
 	st.sess.remove(st.id)
 }
 
-func (st *Stream) refuse() {
+func (st *Wisp) refuse() {
 	st.abort()
 	st.sess.control(frameReset, st.id, nil, nil)
 }
 
-func (st *Stream) receiveDgram(p []byte) {
+func (st *Wisp) receiveDgram(p []byte) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed || len(st.dgrams) >= dgramBacklog {
@@ -500,7 +509,10 @@ func (st *Stream) receiveDgram(p []byte) {
 	notify(st.readable)
 }
 
-func (st *Stream) ReadDatagram() ([]byte, error) {
+func (st *Wisp) ReadPuff() ([]byte, error) {
+	if st.kind != KindPuff {
+		return nil, errKind
+	}
 	for {
 		st.mu.Lock()
 		if len(st.dgrams) > 0 {
@@ -533,7 +545,13 @@ func (st *Stream) ReadDatagram() ([]byte, error) {
 	}
 }
 
-func (st *Stream) WriteDatagram(p []byte) error {
+func (st *Wisp) WritePuff(p []byte) error {
+	if st.kind != KindPuff {
+		return errKind
+	}
+	if len(p) == 0 {
+		return errors.New("mux: empty datagram")
+	}
 	if len(p) > maxPayload {
 		return errors.New("mux: datagram too large")
 	}
@@ -543,22 +561,21 @@ func (st *Stream) WriteDatagram(p []byte) error {
 	if err != nil {
 		return err
 	}
-	st.sess.datagram(st.id, p)
-	return nil
+	return st.sess.puffIt(st.id, p)
 }
 
-func (st *Stream) LocalAddr() net.Addr  { return st.sess.addr(false) }
-func (st *Stream) RemoteAddr() net.Addr { return st.sess.addr(true) }
+func (st *Wisp) LocalAddr() net.Addr  { return st.sess.addr(false) }
+func (st *Wisp) RemoteAddr() net.Addr { return st.sess.addr(true) }
 
-func (st *Stream) SetDeadline(t time.Time) error {
+func (st *Wisp) SetDeadline(t time.Time) error {
 	st.rdl.set(t)
 	st.wdl.set(t)
 	return nil
 }
-func (st *Stream) SetReadDeadline(t time.Time) error  { st.rdl.set(t); return nil }
-func (st *Stream) SetWriteDeadline(t time.Time) error { st.wdl.set(t); return nil }
+func (st *Wisp) SetReadDeadline(t time.Time) error  { st.rdl.set(t); return nil }
+func (st *Wisp) SetWriteDeadline(t time.Time) error { st.wdl.set(t); return nil }
 
-func (st *Stream) Abort() error {
+func (st *Wisp) Abort() error {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()

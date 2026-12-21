@@ -40,7 +40,7 @@ func abortStream(c net.Conn) {
 	}
 }
 
-func Relay(local, remote net.Conn) {
+func Ferry(local, remote net.Conn) {
 	var once sync.Once
 	finish := func(err error) {
 		once.Do(func() {

@@ -15,15 +15,15 @@ const (
 	retryAt  = 5 * time.Second
 )
 
-type LookupFunc func(ctx context.Context, host string) ([]net.IPAddr, error)
-type LookupTTLFunc func(ctx context.Context, host string) ([]string, time.Duration, error)
+type Lookup func(ctx context.Context, host string) ([]net.IPAddr, error)
+type LookupTTL func(ctx context.Context, host string) ([]string, time.Duration, error)
 
-type DNSPool struct {
+type Pool struct {
 	servers []string
 }
 
-func NewDNSPool(entries []string) *DNSPool {
-	p := &DNSPool{}
+func NewPool(entries []string) *Pool {
+	p := &Pool{}
 	seen := map[string]bool{}
 	for _, e := range entries {
 		host := strings.TrimSpace(e)
@@ -44,7 +44,7 @@ func NewDNSPool(entries []string) *DNSPool {
 	return p
 }
 
-func (p *DNSPool) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+func (p *Pool) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
 	ips, _, err := p.LookupTTL(ctx, host)
 	if err != nil {
 		return nil, err
@@ -58,7 +58,7 @@ func (p *DNSPool) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, 
 	return out, nil
 }
 
-func (p *DNSPool) LookupTTL(ctx context.Context, host string) ([]string, time.Duration, error) {
+func (p *Pool) LookupTTL(ctx context.Context, host string) ([]string, time.Duration, error) {
 	if p == nil || len(p.servers) == 0 {
 		return nil, 0, errors.New("dns: no servers")
 	}
@@ -97,12 +97,12 @@ func (p *DNSPool) LookupTTL(ctx context.Context, host string) ([]string, time.Du
 		case r = <-ch:
 		case <-ctx.Done():
 			if len(got) > 0 {
-				return got, maxDur(minTTL, 5*time.Second), nil
+				return got, longer(minTTL, 5*time.Second), nil
 			}
 			return nil, 0, ctx.Err()
 		case <-grace:
 			if len(got) > 0 {
-				return got, maxDur(minTTL, 5*time.Second), nil
+				return got, longer(minTTL, 5*time.Second), nil
 			}
 			grace = nil
 		}
@@ -135,7 +135,7 @@ func (p *DNSPool) LookupTTL(ctx context.Context, host string) ([]string, time.Du
 		}
 	}
 	if len(got) > 0 {
-		ttl := maxDur(minTTL, 5*time.Second)
+		ttl := longer(minTTL, 5*time.Second)
 		if ttl > time.Hour {
 			ttl = time.Hour
 		}
@@ -151,54 +151,54 @@ func (p *DNSPool) LookupTTL(ctx context.Context, host string) ([]string, time.Du
 	return nil, 0, &net.DNSError{Err: msg, Name: host}
 }
 
-func maxDur(a, b time.Duration) time.Duration {
+func longer(a, b time.Duration) time.Duration {
 	if a > b {
 		return a
 	}
 	return b
 }
 
-type dnsEntry struct {
+type crumb struct {
 	ips []string
 	err error
 	exp time.Time
 }
 
-type dnsCall struct {
+type askCall struct {
 	done chan struct{}
 	ips  []string
 	err  error
 }
 
-type NameCache struct {
+type Nest struct {
 	ttl       time.Duration
-	lookup    LookupFunc
-	ttlLookup LookupTTLFunc
+	lookup    Lookup
+	ttlLookup LookupTTL
 
 	mu     sync.Mutex
-	held   map[string]dnsEntry
-	flying map[string]*dnsCall
+	held   map[string]crumb
+	flying map[string]*askCall
 }
 
-func NewNames(ttl time.Duration, lookup LookupFunc) *NameCache {
+func HatchNest(ttl time.Duration, lookup Lookup) *Nest {
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
-	return &NameCache{ttl: ttl, lookup: lookup, held: map[string]dnsEntry{}, flying: map[string]*dnsCall{}}
+	return &Nest{ttl: ttl, lookup: lookup, held: map[string]crumb{}, flying: map[string]*askCall{}}
 }
 
-func NewNamesWithTTL(ttl time.Duration, lookup LookupFunc, ttlLookup LookupTTLFunc) *NameCache {
-	c := NewNames(ttl, lookup)
+func HatchNestTTL(ttl time.Duration, lookup Lookup, ttlLookup LookupTTL) *Nest {
+	c := HatchNest(ttl, lookup)
 	c.ttlLookup = ttlLookup
 	return c
 }
 
-func (c *NameCache) Resolve(ctx context.Context, host string) ([]string, error) {
+func (c *Nest) Find(ctx context.Context, host string) ([]string, error) {
 	if net.ParseIP(host) != nil {
 		return []string{host}, nil
 	}
-	var f *dnsCall
-	var stale dnsEntry
+	var f *askCall
+	var stale crumb
 	for f == nil {
 		c.mu.Lock()
 		if e, ok := c.held[host]; ok && time.Now().Before(e.exp) {
@@ -217,7 +217,7 @@ func (c *NameCache) Resolve(ctx context.Context, host string) ([]string, error) 
 			}
 			return other.ips, other.err
 		}
-		f = &dnsCall{done: make(chan struct{})}
+		f = &askCall{done: make(chan struct{})}
 		c.flying[host] = f
 		stale = c.held[host]
 		c.mu.Unlock()
@@ -241,7 +241,7 @@ func (c *NameCache) Resolve(ctx context.Context, host string) ([]string, error) 
 	if err == nil && len(ips) == 0 {
 		err = errors.New("no address")
 	}
-	e := dnsEntry{exp: time.Now().Add(ttl)}
+	e := crumb{exp: time.Now().Add(ttl)}
 	switch {
 	case err == nil:
 		e.ips = ips
@@ -270,7 +270,7 @@ func (c *NameCache) Resolve(ctx context.Context, host string) ([]string, error) 
 	return f.ips, f.err
 }
 
-func Interleave(ips []string) []string {
+func Mix(ips []string) []string {
 	var v4, v6 []string
 	for _, ip := range ips {
 		if strings.IndexByte(ip, ':') >= 0 {

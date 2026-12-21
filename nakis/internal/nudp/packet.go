@@ -94,9 +94,8 @@ func makeNonce(base [12]byte, seq uint64) [12]byte {
 
 func makeAAD(epoch, seq uint64) [aadSize]byte {
 	var aad [aadSize]byte
-	aad[0] = Version
-	binary.BigEndian.PutUint64(aad[1:1+epochSize], epoch)
-	binary.BigEndian.PutUint64(aad[1+epochSize:], seq)
+	binary.BigEndian.PutUint64(aad[:epochSize], epoch)
+	binary.BigEndian.PutUint64(aad[epochSize:], seq)
 	return aad
 }
 

@@ -17,9 +17,8 @@ func (s *scout) dialNudp(ctx context.Context, addr string) (*carrier, error) {
 		}
 		return raw, err
 	}
-	conn, err := nudp.Dial(ctx, dial, nudp.DialConfig{
-		Key:     s.nudpKey,
-		UUID:    s.id,
+	conn, err := nudp.Dial(ctx, dial, nudp.Call{
+		Key:     s.key,
 		Split:   s.nudpSplit,
 		Timeout: s.handshake,
 	})

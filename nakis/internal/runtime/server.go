@@ -19,6 +19,7 @@ import (
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/doh"
 	"github.com/n-yarvex/nakis/internal/nmux"
+	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/protocol"
 	"github.com/n-yarvex/nakis/internal/resolver"
 	"github.com/n-yarvex/nakis/internal/secure"
@@ -33,50 +34,47 @@ const (
 type connMark struct{ busy atomic.Int32 }
 
 type Lair struct {
-	cfg       config.ServerConfig
-	id        []byte
-	uotMem    atomic.Int64
+	cfg       config.Server
+	key       paw.Key
+	puffMem   atomic.Int64
 	streamMem atomic.Int64
 	slots     chan struct{}
 	hsSlots   chan struct{}
-	names     *resolver.NameCache
+	names     *resolver.Nest
 	logger    *slog.Logger
-	doh       *doh.Resolver
+	doh       *doh.Cloud
 	tlsCfg    *tls.Config
 	nudp      *nudpState
-	tuner     *autotune.Machine
-	muxOpts   nmux.Options
+	tuner     *autotune.Tuner
+	muxOpts   nmux.Tune
 
 	mu       sync.Mutex
 	conns    map[net.Conn]*connMark
-	sessions map[*nmux.Session]struct{}
+	sessions map[*nmux.Den]struct{}
 	closing  bool
 	wg       sync.WaitGroup
 }
 
-func NewLair(cfg config.ServerConfig, logger *slog.Logger) (*Lair, error) {
-	id, err := protocol.ParseUUID(cfg.UUID)
+func Burrow(cfg config.Server, logger *slog.Logger) (*Lair, error) {
+	key, err := paw.Pick(cfg.Key)
 	if err != nil {
 		return nil, err
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	l := &Lair{cfg: cfg, id: id, slots: make(chan struct{}, maxConnsDefault), hsSlots: make(chan struct{}, handshakeSlotLimit), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Session]struct{}{}}
+	l := &Lair{cfg: cfg, key: key, slots: make(chan struct{}, maxConnsDefault), hsSlots: make(chan struct{}, handshakeSlotLimit), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Den]struct{}{}}
 	if cfg.Transport == "nudp" {
-		l.nudp, err = newNudpState(cfg, id)
-		if err != nil {
-			return nil, err
-		}
+		l.nudp = newNudpState(key)
 	} else {
-		l.tlsCfg, err = secure.TLSServerConfig(secure.ServerOptions{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
+		l.tlsCfg, err = secure.ServerTLS(secure.ServerKit{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
 		if err != nil {
 			return nil, err
 		}
 	}
-	l.doh = doh.NewWithSystemFallback(cfg.DoH)
-	l.names = resolver.NewNames(5*time.Second, dohLookup(l.doh))
-	l.tuner = autotune.New(autotune.BoundsFor(cfg.SendPack, cfg.Window, cfg.MaxWindow, cfg.MaxStreams))
+	l.doh = doh.OpenSoft(cfg.DoH)
+	l.names = resolver.HatchNest(5*time.Second, dohLookup(l.doh))
+	l.tuner = autotune.NewTuner(autotune.LimitsFor(cfg.SendPack, cfg.Window, cfg.MaxWindow, cfg.MaxStreams))
 	l.muxOpts = serverMuxOptions(cfg, l.tuner)
 	l.muxOpts.Budget = l.chargeMem
 	for _, addr := range cfg.DoH {
@@ -266,19 +264,19 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	}
 	defer tc.Close()
 	_ = tc.SetReadDeadline(time.Now().Add(min(serverHandshakeTimeout, 3*time.Second)))
-	peek, err := br.Peek(protocol.AuthSize + 1)
+	peek, err := br.Peek(protocol.AuthSize)
 	if err != nil {
 		_ = tc.Close()
 		return
 	}
-	if !protocol.CheckAuth(l.id, bind, peek) {
+	if !protocol.GoodHello(l.key, bind, peek) {
 		l.logger.Debug("合言葉が違う子がいたから、そっと戸を閉めたよ", "remote", raw.RemoteAddr().String())
 		_ = tc.Close()
 		return
 	}
-	_, _ = br.Discard(protocol.AuthSize + 1)
+	_, _ = br.Discard(protocol.AuthSize)
 	_ = tc.SetReadDeadline(time.Time{})
-	if _, err := tc.Write([]byte{protocol.AuthVersion, 0}); err != nil {
+	if _, err := tc.Write([]byte{protocol.Cozy}); err != nil {
 		return
 	}
 	release()
@@ -286,10 +284,10 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	ac := &authConn{Conn: tc, r: br}
 	sess := nmux.ServerWith(ac, l.muxOpts)
 	defer sess.Close()
-	l.serveSession(ctx, sess, mark)
+	l.serveDen(ctx, sess, mark)
 }
 
-func (l *Lair) serveSession(ctx context.Context, sess *nmux.Session, marks ...*connMark) {
+func (l *Lair) serveDen(ctx context.Context, sess *nmux.Den, marks ...*connMark) {
 	l.mu.Lock()
 	l.sessions[sess] = struct{}{}
 	l.mu.Unlock()
@@ -322,7 +320,7 @@ func (l *Lair) serveSession(ctx context.Context, sess *nmux.Session, marks ...*c
 			}
 		}
 		l.mu.Unlock()
-		go func(st *nmux.Stream) {
+		go func(st *nmux.Wisp) {
 			defer func() {
 				open.Add(-1)
 				l.mu.Lock()
@@ -336,7 +334,7 @@ func (l *Lair) serveSession(ctx context.Context, sess *nmux.Session, marks ...*c
 					l.logger.Error("小さなストリームがちょっと暴れたけど（ぎゅっと抱きしめたよ）", "err", r)
 				}
 			}()
-			l.handleStream(ctx, st)
+			l.handleWisp(ctx, st)
 		}(st)
 	}
 }
@@ -357,28 +355,23 @@ func (l *Lair) chargeMem(delta int64) bool {
 	}
 }
 
-func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
+func (l *Lair) handleWisp(ctx context.Context, st *nmux.Wisp) {
 	defer st.Close()
 	switch st.Kind() {
-	case nmux.KindStream:
+	case nmux.KindFlow:
+		l.handleTcp(ctx, st)
+	case nmux.KindPuff:
+		l.handlePuff(ctx, st)
 	default:
 		_ = st.Abort()
-		return
 	}
-	host, port, n, err := protocol.DecodeAddr(st.Addr())
+}
+
+func (l *Lair) handleTcp(ctx context.Context, st *nmux.Wisp) {
+	host, port, n, err := protocol.UnpackAddr(st.Addr())
 	if err != nil || n != len(st.Addr()) {
-		_, _ = st.Write(protocol.OopsBytes(0, "bad request"))
+		_, _ = st.Write(protocol.Yelp(0, "bad request"))
 		_ = st.CloseWrite()
-		return
-	}
-	if host == protocol.UoTHost {
-		st.SetNoCoalesce(true)
-		if port != 0 {
-			_, _ = st.Write(protocol.OopsBytes(0, "bad request"))
-			_ = st.CloseWrite()
-			return
-		}
-		l.handleUoT(ctx, st)
 		return
 	}
 	target := net.JoinHostPort(host, fmt.Sprintf("%d", port))
@@ -387,7 +380,7 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 	up, err := l.dialTarget(dctx, host, port)
 	if err != nil {
 		l.logger.Debug("ノックしたけど、行き先が返事をしてくれなかったにゃ", "target", target, "err", err)
-		_, _ = st.Write(protocol.OopsBytes(errnoOf(err), oopsText(err)))
+		_, _ = st.Write(protocol.Yelp(errnoOf(err), oopsText(err)))
 		_ = st.CloseWrite()
 		return
 	}
@@ -395,49 +388,7 @@ func (l *Lair) handleStream(ctx context.Context, st *nmux.Stream) {
 		_ = up.Close()
 		return
 	}
-	Relay(st, up)
-}
-
-func (l *Lair) udpAddr(ctx context.Context, host string, lock, unlock func(), cache map[string]netip.Addr) (netip.Addr, bool) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.WithZone("").Unmap(), true
-	}
-	lock()
-	ip, ok := cache[host]
-	unlock()
-	if ok {
-		return ip, true
-	}
-	rctx, cancel := context.WithTimeout(ctx, serverDialTimeout)
-	defer cancel()
-	list, err := l.names.Resolve(rctx, host)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	var pick netip.Addr
-	for _, item := range list {
-		v, err := netip.ParseAddr(item)
-		if err != nil {
-			continue
-		}
-		v = v.WithZone("").Unmap()
-		if blockedAddr(v) {
-			continue
-		}
-		if !pick.IsValid() || (v.Is4() && !pick.Is4()) {
-			pick = v
-		}
-	}
-	if !pick.IsValid() {
-		return netip.Addr{}, false
-	}
-	lock()
-	if len(cache) > 256 {
-		clear(cache)
-	}
-	cache[host] = pick
-	unlock()
-	return pick, true
+	Ferry(st, up)
 }
 
 func oopsText(err error) string {
@@ -447,8 +398,8 @@ func oopsText(err error) string {
 	switch {
 	case errors.Is(err, errPrivate):
 		return "target not allowed"
-	case errors.Is(err, errUoTStreamLimit):
-		return "udp stream limit reached"
+	case errors.Is(err, errPuffFull):
+		return "udp association limit reached"
 	case errors.As(err, &dns) && dns.IsNotFound:
 		return "name not found"
 	case errors.As(err, &dns):
@@ -522,14 +473,14 @@ func (l *Lair) dialer() *net.Dialer {
 }
 
 func (l *Lair) addresses(ctx context.Context, host string) ([]string, error) {
-	ips, err := l.names.Resolve(ctx, host)
+	ips, err := l.names.Find(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 	if len(ips) == 0 {
 		return nil, errors.New("no usable address")
 	}
-	ips = resolver.Interleave(ips)
+	ips = resolver.Mix(ips)
 	if len(ips) > dialWidth {
 		ips = ips[:dialWidth]
 	}

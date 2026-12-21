@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -23,37 +22,21 @@ import (
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/doh"
 	"github.com/n-yarvex/nakis/internal/nmux"
-	"github.com/n-yarvex/nakis/internal/nudp"
+	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/protocol"
 	"github.com/n-yarvex/nakis/internal/resolver"
 	"github.com/n-yarvex/nakis/internal/secure"
 )
 
 const (
-	spawnCap   = 16
-	raceStep   = 50 * time.Millisecond
-	dnsTTL     = 30 * time.Second
-	udpTimeout = 5 * time.Minute
-	scoreCap   = 4096
-	maxDrain   = 5 * time.Second
+	spawnCap = 16
+	raceStep = 50 * time.Millisecond
+	dnsTTL   = 30 * time.Second
+	scoreCap = 4096
+	maxDrain = 5 * time.Second
 )
 
 var errSkipped = errors.New("dial skipped")
-
-var udpTimeouts = map[int]time.Duration{
-	53: 10 * time.Second, 123: 10 * time.Second, 3478: 10 * time.Second, 443: 30 * time.Second,
-}
-
-func udpIdle(cur time.Duration, port int) time.Duration {
-	t := udpTimeout
-	if v, ok := udpTimeouts[port]; ok {
-		t = v
-	}
-	if cur > t {
-		return cur
-	}
-	return t
-}
 
 type tuning struct {
 	poolHi int
@@ -61,7 +44,7 @@ type tuning struct {
 }
 
 type carrier struct {
-	sess     *nmux.Session
+	sess     *nmux.Den
 	seq      uint64
 	reserved atomic.Int32
 	opened   time.Time
@@ -303,7 +286,7 @@ func (p *furPool) closeAll() {
 	}
 }
 
-type sessionRef struct {
+type leash struct {
 	mu      sync.Mutex
 	app     net.Conn
 	cancel  context.CancelFunc
@@ -311,7 +294,7 @@ type sessionRef struct {
 	aborted bool
 }
 
-func (s *sessionRef) bind(c net.Conn) bool {
+func (s *leash) bind(c net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.aborted {
@@ -321,7 +304,7 @@ func (s *sessionRef) bind(c net.Conn) bool {
 	return true
 }
 
-func (s *sessionRef) abort() {
+func (s *leash) abort() {
 	s.mu.Lock()
 	s.aborted = true
 	st, cancel := s.stream, s.cancel
@@ -336,12 +319,12 @@ func (s *sessionRef) abort() {
 }
 
 type Kitten struct {
-	cfg     config.ClientConfig
-	id      []byte
+	cfg     config.Client
+	key     paw.Key
 	tlsCfg  *tls.Config
 	scout   *scout
-	muxOpts nmux.Options
-	tuner   *autotune.Machine
+	muxOpts nmux.Tune
+	tuner   *autotune.Tuner
 	pool    *furPool
 	logger  *slog.Logger
 
@@ -369,14 +352,14 @@ type Kitten struct {
 	tuneLap   int
 
 	smu     sync.Mutex
-	active  map[*sessionRef]struct{}
+	active  map[*leash]struct{}
 	closing bool
 	firstUp atomic.Bool
 	pinged  atomic.Bool
 }
 
-func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
-	id, err := protocol.ParseUUID(cfg.UUID)
+func Hatch(cfg config.Client, logger *slog.Logger) (*Kitten, error) {
+	key, err := paw.Pick(cfg.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -385,15 +368,10 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	}
 	isNudp := cfg.Transport == "nudp"
 	var tlsCfg *tls.Config
-	var nuKey nudp.Key
 	if isNudp {
-		nuKey, err = nudp.ParseKey(cfg.NUDPKey)
-		if err != nil {
-			return nil, err
-		}
 		cfg.MaxCarriers = 1
 	} else {
-		tlsCfg, err = secure.TLSClientConfig(secure.ClientOptions{
+		tlsCfg, err = secure.ClientTLS(secure.ClientKit{
 			ServerName: cfg.SNI,
 			Pins:       cfg.TLSPins,
 			ECHConfig:  cfg.ECHConfig,
@@ -405,15 +383,15 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	k := &Kitten{
 		cfg:    cfg,
-		id:     id,
+		key:    key,
 		tlsCfg: tlsCfg,
 		logger: logger,
 		ctx:    ctx,
 		cancel: cancel,
 		pool:   newFurPool(cfg.MaxCarriers, cfg.MaxStreams),
-		tuner:  autotune.New(autotune.BoundsFor(cfg.SendPack, cfg.Window, cfg.MaxWindow, cfg.MaxStreams)),
+		tuner:  autotune.NewTuner(autotune.LimitsFor(cfg.SendPack, cfg.Window, cfg.MaxWindow, cfg.MaxStreams)),
 		want:   poolLoDefault,
-		active: map[*sessionRef]struct{}{},
+		active: map[*leash]struct{}{},
 		kick:   make(chan struct{}, 1),
 	}
 	hi := max(cfg.MaxCarriers, 1)
@@ -426,14 +404,13 @@ func NewKitten(cfg config.ClientConfig, logger *slog.Logger) (*Kitten, error) {
 	mid := k.tuneMid
 	k.tuneNow.Store(&mid)
 	k.scout = &scout{
-		id:        id,
+		key:       key,
 		tlsCfg:    tlsCfg,
 		nudp:      isNudp,
-		nudpKey:   nuKey,
 		nudpSplit: cfg.NUDPSplit,
 		handshake: handshakeTimeoutDefault,
 		step:      raceStep,
-		dns:       resolver.NewNames(5*time.Second, dohLookup(doh.New(cfg.DoH))),
+		dns:       resolver.HatchNest(5*time.Second, dohLookup(doh.Open(cfg.DoH))),
 		spare: func(c *carrier) {
 			if !k.pool.add(c) {
 				_ = c.sess.Close()
@@ -464,7 +441,7 @@ func (k *Kitten) pingHint(err error) {
 		return
 	}
 	if k.pinged.CompareAndSwap(false, true) {
-		k.logger.Warn("サーバーがにゃっと返事する前に切れちゃった…uuid か機嫌を確認してね", "err", err)
+		k.logger.Warn("サーバーがにゃっと返事する前に切れちゃった…キーか機嫌を確認してね", "err", err)
 		time.AfterFunc(30*time.Second, func() { k.pinged.Store(false) })
 	}
 }
@@ -631,7 +608,7 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 	}
 }
 
-func (k *Kitten) openStream(ctx context.Context, kind byte, addr []byte) (*nmux.Stream, *carrier, error) {
+func (k *Kitten) openWisp(ctx context.Context, kind byte, addr []byte) (*nmux.Wisp, *carrier, error) {
 	var finalErr error
 	for i := 0; i < 2; i++ {
 		c, err := k.lease(ctx)
@@ -650,28 +627,28 @@ func (k *Kitten) openStream(ctx context.Context, kind byte, addr []byte) (*nmux.
 	return nil, nil, finalErr
 }
 
-func (k *Kitten) beginSession(app net.Conn) (*sessionRef, bool) {
+func (k *Kitten) take(app net.Conn) (*leash, bool) {
 	k.smu.Lock()
 	defer k.smu.Unlock()
 	if k.closing {
 		return nil, false
 	}
-	ref := &sessionRef{app: app}
+	ref := &leash{app: app}
 	k.active[ref] = struct{}{}
 	k.work.Add(1)
 	return ref, true
 }
 
-func (k *Kitten) endSession(ref *sessionRef) {
+func (k *Kitten) drop(ref *leash) {
 	k.smu.Lock()
 	delete(k.active, ref)
 	k.smu.Unlock()
 	k.work.Done()
 }
 
-func (k *Kitten) abortSessions() {
+func (k *Kitten) dropAll() {
 	k.smu.Lock()
-	refs := make([]*sessionRef, 0, len(k.active))
+	refs := make([]*leash, 0, len(k.active))
 	for r := range k.active {
 		refs = append(refs, r)
 	}
@@ -696,7 +673,7 @@ func (k *Kitten) Shutdown(timeout time.Duration) {
 	case <-done:
 	case <-time.After(timeout):
 		k.logger.Warn("まだ帰りたがらない子がいるから、先にそっと終わらせるね")
-		k.abortSessions()
+		k.dropAll()
 		select {
 		case <-done:
 		case <-time.After(maxDrain):
@@ -736,19 +713,19 @@ func (k *Kitten) ServeSOCKS5(ctx context.Context, listenAddr string) error {
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetKeepAlive(true)
 		}
-		ref, ok := k.beginSession(c)
+		ref, ok := k.take(c)
 		if !ok {
 			_ = c.Close()
 			continue
 		}
 		go func() {
-			defer k.endSession(ref)
+			defer k.drop(ref)
 			k.handleSocks(ctx, c, ref)
 		}()
 	}
 }
 
-func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionRef) {
+func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *leash) {
 	defer app.Close()
 	defer k.pool.notify()
 	ctx, cancel := context.WithCancel(parent)
@@ -767,7 +744,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 		k.handleUDP(ctx, app, ref, req)
 		return
 	}
-	addr, err := protocol.EncodeAddr(req.host, req.port)
+	addr, err := protocol.PackAddr(req.host, req.port)
 	if err != nil {
 		_, _ = app.Write(replyNoAdr)
 		return
@@ -776,7 +753,7 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 	k.used++
 	k.mu.Unlock()
 	acqCtx, acqCancel := context.WithTimeout(ctx, acquireTimeoutDefault)
-	st, car, err := k.openStream(acqCtx, nmux.KindStream, addr)
+	st, car, err := k.openWisp(acqCtx, nmux.KindFlow, addr)
 	acqCancel()
 	if err != nil {
 		if ctx.Err() == nil {
@@ -805,10 +782,10 @@ func (k *Kitten) handleSocks(parent context.Context, app net.Conn, ref *sessionR
 		abortStream(rstream)
 		return
 	}
-	Relay(app, rstream)
+	Ferry(app, rstream)
 }
 
-func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, req socksReq) {
+func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *leash, req socksReq) {
 	defer k.pool.notify()
 	local, lok := app.LocalAddr().(*net.TCPAddr)
 	remote, rok := app.RemoteAddr().(*net.TCPAddr)
@@ -825,26 +802,21 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	k.mu.Lock()
 	k.used++
 	k.mu.Unlock()
-	addr, err := protocol.EncodeAddr(protocol.UoTHost, 0)
-	if err != nil {
-		_, _ = app.Write(replyBad)
-		return
-	}
 	acqCtx, acqCancel := context.WithTimeout(ctx, acquireTimeoutDefault)
-	st, _, err := k.openStream(acqCtx, nmux.KindStream, addr)
+	st, _, err := k.openWisp(acqCtx, nmux.KindPuff, nil)
 	acqCancel()
 	if err != nil {
 		_, _ = app.Write(replyBad)
 		return
 	}
-	st.SetNoCoalesce(true)
 	if !ref.bind(st) {
 		_ = st.Abort()
 		return
 	}
 	_ = st.SetReadDeadline(time.Now().Add(acquireTimeoutDefault))
-	if err := protocol.ReadReply(st); err != nil {
-		_ = st.SetReadDeadline(time.Time{})
+	ack, err := st.ReadPuff()
+	_ = st.SetReadDeadline(time.Time{})
+	if err != nil {
 		if ctx.Err() == nil {
 			k.logger.Debug("UDP の返事がもらえなかったにゃ", "err", err)
 		}
@@ -852,15 +824,30 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 		_, _ = app.Write(socksReplyForError(err))
 		return
 	}
-	_ = st.SetReadDeadline(time.Time{})
+	var reject error
+	switch {
+	case len(ack) == 1 && ack[0] == protocol.Cozy:
+	case len(ack) >= 3 && ack[0] == protocol.Oops:
+		n := int(ack[2])
+		if 3+n <= len(ack) {
+			reject = &protocol.MewError{Code: ack[1], Msg: string(ack[3 : 3+n])}
+		} else {
+			reject = errors.New("udp association refused")
+		}
+	default:
+		reject = errors.New("udp association refused")
+	}
+	if reject != nil {
+		_ = st.Abort()
+		_, _ = app.Write(socksReplyForError(reject))
+		return
+	}
 	if _, err := app.Write(socksBound(local.IP, relay.LocalAddr().(*net.UDPAddr).Port)); err != nil {
-		abortStream(st)
+		_ = st.Abort()
 		return
 	}
 	var peer atomic.Pointer[net.UDPAddr]
-	var idleTimeout atomic.Int64
 	var active atomic.Int64
-	idleTimeout.Store(0)
 	active.Store(time.Now().UnixNano())
 	var wantPort uint16
 	if ip, err := netip.ParseAddr(req.host); err == nil && !ip.IsUnspecified() {
@@ -869,8 +856,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		buf := make([]byte, 0xffff+300)
-		var wmu sync.Mutex
+		buf := make([]byte, 0xffff)
 		for {
 			n, from, err := relay.ReadFromUDP(buf)
 			if err != nil {
@@ -894,16 +880,12 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 			if !ok || port == 0 {
 				continue
 			}
-			rec, err := protocol.EncodeUDPRecord(host, port, data)
-			if err != nil {
+			rec, err := protocol.PackPuff(host, port, data)
+			if err != nil || len(rec) > nmux.MaxPuff {
 				continue
 			}
 			active.Store(time.Now().UnixNano())
-			idleTimeout.Store(int64(udpIdle(time.Duration(idleTimeout.Load()), int(port))))
-			wmu.Lock()
-			_, err = st.Write(rec)
-			wmu.Unlock()
-			if err != nil {
+			if err := st.WritePuff(rec); err != nil {
 				return
 			}
 		}
@@ -911,18 +893,12 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	downDone := make(chan struct{})
 	go func() {
 		defer close(downDone)
-		br := bufio.NewReaderSize(st, 32<<10)
-		rr := protocol.NewUDPRecordReader(br)
-		buf := make([]byte, 0x10000)
 		for {
-			timeout := time.Duration(idleTimeout.Load())
-			if timeout <= 0 {
-				timeout = udpTimeout
-			}
-			_ = st.SetReadDeadline(time.Unix(0, active.Load()).Add(timeout))
-			host, port, data, err := rr.Read(buf)
+			idleAt := time.Unix(0, active.Load()).Add(udpIdleDefault)
+			_ = st.SetReadDeadline(idleAt)
+			rec, err := st.ReadPuff()
 			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, active.Load())) < timeout {
+				if isTimeout(err) && time.Since(time.Unix(0, active.Load())) < udpIdleDefault {
 					continue
 				}
 				return
@@ -930,6 +906,10 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 			active.Store(time.Now().UnixNano())
 			to := peer.Load()
 			if to == nil {
+				continue
+			}
+			host, port, data, err := protocol.UnpackPuff(rec)
+			if err != nil || port == 0 {
 				continue
 			}
 			out, ok := socksUDPReply(host, port, data)
@@ -954,8 +934,6 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	_ = relay.Close()
 	_ = st.Abort()
 	<-upDone
-	_ = st.CloseWrite()
-	_ = st.Close()
 	<-downDone
 	<-ctlDone
 }
@@ -971,19 +949,18 @@ type scoreCard struct {
 type scout struct {
 	servers   []hostPort
 	dialer    net.Dialer
-	id        []byte
+	key       paw.Key
 	tlsCfg    *tls.Config
 	nudp      bool
-	nudpKey   nudp.Key
 	nudpSplit bool
 	handshake time.Duration
 	step      time.Duration
-	dns       *resolver.NameCache
+	dns       *resolver.Nest
 	spare     func(*carrier)
 
 	bookMu sync.Mutex
 	book   map[string]*scoreCard
-	mux    nmux.Options
+	mux    nmux.Tune
 	rtt    int64
 }
 
@@ -1047,12 +1024,12 @@ func (s *scout) candidates(ctx context.Context) ([]string, error) {
 	var addrs []string
 	var lastErr error
 	for _, sv := range s.servers {
-		ips, err := s.dns.Resolve(ctx, sv.host)
+		ips, err := s.dns.Find(ctx, sv.host)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		for _, ip := range resolver.Interleave(ips) {
+		for _, ip := range resolver.Mix(ips) {
 			addrs = append(addrs, net.JoinHostPort(ip, sv.port))
 		}
 	}
@@ -1088,21 +1065,21 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 		return nil, err
 	}
 	_ = tc.SetWriteDeadline(time.Now().Add(s.handshake))
-	_, err = tc.Write(protocol.AuthHello(s.id, bind))
+	_, err = tc.Write(protocol.Hello(s.key, bind))
 	_ = tc.SetWriteDeadline(time.Time{})
 	if err != nil {
 		return nil, err
 	}
 	_ = tc.SetReadDeadline(time.Now().Add(s.handshake))
-	var ack [2]byte
+	var ack [1]byte
 	if _, err := io.ReadFull(tc, ack[:]); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}
 	_ = tc.SetReadDeadline(time.Time{})
-	if ack[0] != protocol.AuthVersion || ack[1] != 0 {
+	if ack[0] != protocol.Cozy {
 		_ = tc.Close()
-		return nil, fmt.Errorf("auth refused: version=%d code=%d", ack[0], ack[1])
+		return nil, fmt.Errorf("auth refused: code=0x%x", ack[0])
 	}
 	sess := nmux.ClientWith(tc, s.mux)
 	return &carrier{sess: sess, opened: time.Now()}, nil
@@ -1321,7 +1298,7 @@ func (k *Kitten) babysit(c *carrier) {
 			if ticks%3 == 0 {
 				c.sess.PingNow()
 			}
-			info := c.sess.Info()
+			info := c.sess.Glance()
 			if info.Streams == 0 && c.reserved.Load() == 0 && info.Idle > 55*time.Second {
 				k.pool.drop(c)
 				return

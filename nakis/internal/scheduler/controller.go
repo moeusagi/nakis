@@ -23,17 +23,17 @@ type snapshot struct {
 	rttVar     time.Duration
 	queue      time.Duration
 	goodput    float64
-	mode       Mode
+	mode       Mood
 }
 
-type controller struct {
-	opt      Options
+type brain struct {
+	opt      Tune
 	mu       sync.Mutex
 	batch    int
 	frame    int
 	delay    time.Duration
 	window   int
-	mode     Mode
+	mode     Mood
 	rtt      time.Duration
 	rttMin   time.Duration
 	rttVar   time.Duration
@@ -46,17 +46,17 @@ type controller struct {
 	tail     int
 	lull     time.Duration
 	stats    snapshot
-	history  *ring[Sample]
-	auto     *autotune.Machine
-	dec      autotune.Decision
+	history  *ring[Whiff]
+	auto     *autotune.Tuner
+	dec      autotune.Verdict
 }
 
-func newController(o Options) *controller {
+func newBrain(o Tune) *brain {
 	if o.FloorBatch <= 0 {
-		o.FloorBatch = DefaultOptions().FloorBatch
+		o.FloorBatch = HomeTune().FloorBatch
 	}
 	if o.CeilBatch < o.FloorBatch {
-		o.CeilBatch = DefaultOptions().CeilBatch
+		o.CeilBatch = HomeTune().CeilBatch
 	}
 	if o.StartBatch < o.FloorBatch || o.StartBatch > o.CeilBatch {
 		o.StartBatch = clampInt(o.StartBatch, o.FloorBatch, o.CeilBatch)
@@ -79,26 +79,26 @@ func newController(o Options) *controller {
 	if o.Hold < 1 {
 		o.Hold = 4
 	}
-	bounds := autotune.BoundsFor(o.Pack, o.Window, o.MaxWindow, o.MaxStreams)
+	bounds := autotune.LimitsFor(o.Pack, o.Window, o.MaxWindow, o.MaxStreams)
 	auto := o.Tuner
 	if auto == nil {
-		auto = autotune.New(bounds)
+		auto = autotune.NewTuner(bounds)
 	}
 	win := o.Window
 	if win <= 0 {
 		win = bounds.WindowMin
 	}
 	initFrame := clampInt((o.MinFrame+o.MaxFrame)/2, o.MinFrame, o.MaxFrame)
-	return &controller{
+	return &brain{
 		opt:     o,
 		batch:   o.StartBatch,
 		frame:   initFrame,
 		delay:   o.MinDelay * 2,
 		window:  win,
-		mode:    ModeCalm,
-		history: newRing[Sample](o.History),
+		mode:    MoodCalm,
+		history: newRing[Whiff](o.History),
 		auto:    auto,
-		dec: autotune.Decision{
+		dec: autotune.Verdict{
 			Batch:  o.StartBatch,
 			Frame:  initFrame,
 			Delay:  o.MinDelay * 2,
@@ -112,22 +112,22 @@ func newController(o Options) *controller {
 	}
 }
 
-func modeForState(s autotune.State) Mode {
+func modeForState(s autotune.State) Mood {
 	switch s {
 	case autotune.Burst:
-		return ModeBulk
+		return MoodBulk
 	case autotune.Congested, autotune.Blackout, autotune.Probe:
-		return ModeConstrained
+		return MoodTight
 	case autotune.Warmup, autotune.Calm:
-		return ModeCalm
+		return MoodCalm
 	case autotune.Recover:
-		return ModeInteractive
+		return MoodChatty
 	default:
-		return ModeMixed
+		return MoodMixed
 	}
 }
 
-func (c *controller) plan(in Input) Plan {
+func (c *brain) plan(in Ask) Idea {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if in.RTT > 0 {
@@ -143,10 +143,10 @@ func (c *controller) plan(in Input) Plan {
 		c.rttVar = durationEWMA(c.rttVar, diff, 4)
 	}
 	c.observeQueue(in)
-	p := Plan{
+	p := Idea{
 		Batch: c.batch,
 		Frame: c.frame,
-		Mode:  c.mode,
+		Mood:  c.mode,
 	}
 	if in.Urgent > 0 {
 		c.stats.urgentHits++
@@ -189,7 +189,7 @@ func (c *controller) plan(in Input) Plan {
 	return p
 }
 
-func (c *controller) observeQueue(in Input) {
+func (c *brain) observeQueue(in Ask) {
 	q := 0
 	if in.Queued > 0 {
 		rate := c.goodput
@@ -201,7 +201,7 @@ func (c *controller) observeQueue(in Input) {
 	c.queue = durationEWMA(c.queue, time.Duration(q), 8)
 }
 
-func (c *controller) delayFor(in Input) time.Duration {
+func (c *brain) delayFor(in Ask) time.Duration {
 	if in.Urgent > 0 {
 		return 0
 	}
@@ -228,7 +228,7 @@ func (c *controller) delayFor(in Input) time.Duration {
 	return clampDur(base, c.opt.MinDelay, c.opt.MaxDelay)
 }
 
-func (c *controller) report(s Sample) {
+func (c *brain) report(s Whiff) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s.At.IsZero() {
@@ -272,7 +272,7 @@ func (c *controller) report(s Sample) {
 		c.stats.frames += uint64(s.Frames)
 	}
 	c.stats.flushes++
-	dec := c.auto.Observe(autotune.Sample{
+	dec := c.auto.Sniff(autotune.Sample{
 		RTT: s.RTT, QueueBytes: s.Queued, Streams: s.Streams, Small: s.Small, Urgent: s.Urgent,
 		Bytes: s.Bytes, Took: s.Took, Success: s.Success, Now: s.At,
 	})
@@ -313,7 +313,7 @@ func ewmaFloat(old, cur float64, shift int) float64 {
 	return old + (cur-old)/float64(shift)
 }
 
-func (c *controller) snapshot() snapshot {
+func (c *brain) snapshot() snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.stats

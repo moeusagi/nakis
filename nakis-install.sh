@@ -61,7 +61,7 @@ validate() {
   local kind=$1 v=$2
   case "$kind" in
     port)   [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 65535 ] ;;
-    uuid)   local u=${v//-/}; [[ "$u" =~ ^[0-9a-fA-F]{32}$ ]] ;;
+    key)    [[ "$v" =~ ^([A-Za-z0-9_-]{43}|[A-Za-z0-9+/]{43}|[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43}=)$ ]] && [ "$v" != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ] && [ "$v" != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ] ;;
     bool)   [ "$v" = true ] || [ "$v" = false ] ;;
     bit)    [ "$v" = 0 ] || [ "$v" = 1 ] ;;
     int:*)  local lo hi; IFS=: read -r _ lo hi <<<"$kind"
@@ -105,25 +105,24 @@ validate() {
     name)   [ "${#v}" -le 60 ] && [[ "$v" != *[\"\\\&\#\?%\$\`]* ]] && [[ "$v" =~ ^[^[:cntrl:]]+$ ]] ;;
     tls)    [ "$v" = self ] || [ "$v" = own ] ;;
     transport) [ "$v" = tcp ] || [ "$v" = nudp ] ;;
-    nudpkey) [[ "$v" =~ ^[A-Za-z0-9+/]{43}=$ ]] && [ "$v" != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ] ;;
     file)   [ -f "$v" ] && [ -r "$v" ] ;;
     *)      return 1 ;;
   esac
 }
 
 
-KEYS=(HOSTS PORT PUBLIC_PORT BIND UUID NODE_NAME TRANSPORT NUDP_KEY TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
+KEYS=(HOSTS PORT PUBLIC_PORT BIND KEY NODE_NAME TRANSPORT TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
 
 set_defaults() {
-  HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; UUID=; NODE_NAME=nakis
-  TRANSPORT=tcp; NUDP_KEY=; TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
+  HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; KEY=; NODE_NAME=nakis
+  TRANSPORT=tcp; TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
   DOH=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=262144; MAX_WINDOW=8388608; SEND_PACK=32768; SEND_TAIL=512; SHAPE_UP=[]
 }
 
 kind_of() {
   case "$1" in
-    HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; UUID) echo uuid ;;
-    NODE_NAME) echo name ;; TRANSPORT) echo transport ;; NUDP_KEY) echo nudpkey ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
+    HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; KEY) echo key ;;
+    NODE_NAME) echo name ;; TRANSPORT) echo transport ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
     ECH) echo bit ;; DOH) echo doh ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65534 ;; SHAPE_UP) echo shape ;;
     LOG_LEVEL) echo level ;;
   esac
@@ -184,7 +183,7 @@ prompt() {
   if [ "$adv" = adv ] && [ "$ADVANCED" != 1 ]; then return 0; fi
   while :; do
     shown=$cur; [ -z "$shown" ] && shown="空"
-    [ "$kind" = nudpkey ] && [ -n "$cur" ] && shown="已设置（回车保持不变，输入 - 重新生成）"
+    [ "$kind" = key ] && [ -n "$cur" ] && shown="已设置（回车保持不变，输入 - 重新生成）"
     read -r -p "  $text [${shown}]: " val </dev/tty || die "读取输入失败"
     val=${val#"${val%%[![:space:]]*}"}; val=${val%"${val##*[![:space:]]}"}
     if [ -z "$val" ]; then val=$cur; fi
@@ -415,15 +414,12 @@ install_self() {
 }
 
 
-new_uuid() {
-  local u=
-  if [ -r /proc/sys/kernel/random/uuid ]; then u=$(cat /proc/sys/kernel/random/uuid 2>/dev/null); fi
-  if ! validate uuid "$u"; then
-    local h; h=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
-    u="${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20:12}"
-  fi
-  validate uuid "$u" || die "生成 uuid 失败"
-  printf '%s' "$u"
+new_key() {
+  local k=
+  [ -x "$BIN" ] || die "还没有安装程序，请先运行：nakisctl install"
+  k=$("$BIN" key 2>/dev/null | sed -n 's/^  "key": "\(.*\)"$/\1/p' | head -n 1)
+  validate key "$k" || die "生成密钥失败"
+  printf '%s' "$k"
 }
 
 detect_ip() {
@@ -473,9 +469,8 @@ render_server_json() {
     {
       echo "{"
       echo "  \"listen\": \"$listen\","
-      echo "  \"uuid\": \"$UUID\","
+      echo "  \"key\": \"$KEY\","
       echo "  \"transport\": \"nudp\","
-      echo "  \"nudp_key\": \"$NUDP_KEY\","
       echo "  \"doh\": [$doh],"
       echo "  \"log_level\": \"$LOG_LEVEL\","
       echo "  \"max_streams\": $MAX_STREAMS,"
@@ -488,7 +483,7 @@ render_server_json() {
   {
     echo "{"
     echo "  \"listen\": \"$listen\","
-    echo "  \"uuid\": \"$UUID\","
+    echo "  \"key\": \"$KEY\","
     echo "  \"transport\": \"tcp\","
     echo "  \"doh\": [$doh],"
     echo "  \"log_level\": \"$LOG_LEVEL\","
@@ -771,9 +766,12 @@ print_next_steps() {
   echo "  4) 客户端连不上时先看日志：$CTL logs；再运行体检：$CTL check。"
   if [ "$TRANSPORT" = tcp ] && [ "$TLS_MODE" = self ]; then
     echo "  5) 自签证书指纹在链接里；换服务器地址后请重新运行 nakisctl link 并更新客户端。"
+    echo "  6) 链接包含统一密钥（TCP 认证与 NUDP 共用），请只发给可信的人；密钥文件在 $CONF/paw.key（权限 600）。"
   elif [ "$TRANSPORT" = nudp ]; then
-    echo "  5) 链接包含 NUDP 预共享密钥，请只发给可信的人；密钥在 $CONF/nudp.key（权限 600）。"
+    echo "  5) 链接包含统一密钥（TCP 认证与 NUDP 共用），请只发给可信的人；密钥文件在 $CONF/paw.key（权限 600）。"
     echo "  6) NUDP 依赖服务端时钟（握手容差约 2 分钟），脚本已配置校时；排障可运行：nakisctl timesync / nakisctl check。"
+  else
+    echo "  5) 链接包含统一密钥（TCP 认证与 NUDP 共用），请只发给可信的人；密钥文件在 $CONF/paw.key（权限 600）。"
   fi
   echo
 }
@@ -840,11 +838,12 @@ do_update() {
   restart_and_report
 }
 
-do_uuid() {
+do_key() {
   is_installed || die "还没有安装"
   load_settings
-  UUID=$(new_uuid)
+  KEY=$(new_key)
   apply_config; restart_and_report; show_links
+  echo "${C_Y}旧链接里的密钥已经失效；请把上面新生成的链接发给所有客户端。${C_0}"
 }
 
 do_cert() {
@@ -871,17 +870,6 @@ do_sync_cert() {
   apply_config; restart_and_report
 }
 
-do_rotate_key() {
-  is_installed || die "还没有安装，请先运行：nakisctl install"
-  load_settings
-  [ "$TRANSPORT" = nudp ] || die "只有 NUDP 模式使用预共享密钥（当前是 TCP）。切换传输：nakisctl transport nudp"
-  NUDP_KEY=
-  apply_config
-  restart_and_report
-  show_links
-  echo "${C_Y}旧链接里的密钥已经失效；请把上面新生成的链接发给所有客户端。${C_0}"
-}
-
 do_transport() {
   is_installed || die "还没有安装，请先运行：nakisctl install"
   load_settings
@@ -897,12 +885,6 @@ do_transport() {
   if [ "$target" = "$TRANSPORT" ]; then
     say "当前已经是 $target 传输；需要重建链接可运行 nakisctl link"
     return 0
-  fi
-  if [ "$target" = nudp ]; then
-    NUDP_KEY=
-    say "已切换到 NUDP：将自动生成新的预共享密钥，旧 TCP 链接失效。"
-  else
-    say "已切换到 TCP：旧 NUDP 链接和密钥文件将被清理（证书保留 / 缺失时自动生成）。"
   fi
   TRANSPORT=$target
   apply_config
@@ -974,7 +956,7 @@ do_detail() {
   [ -x "$BIN" ] && echo "  版本：$("$BIN" version 2>/dev/null)"
   echo "  配置：$CONF/server.json"
   local f
-  for f in "$CONF/settings.env" "$CONF/server.json" "$CONF/cert.pem" "$CONF/key.pem" "$CONF/ech_keys.json" "$CONF/nudp.key" "$CONF/links.txt" "$CONF/sub.txt"; do
+  for f in "$CONF/settings.env" "$CONF/server.json" "$CONF/cert.pem" "$CONF/key.pem" "$CONF/ech_keys.json" "$CONF/paw.key" "$CONF/links.txt" "$CONF/sub.txt"; do
     if [ -e "$f" ]; then
       printf '  文件：%-36s 大小 %s 字节  权限 %s\n' "$f" "$(file_size "$f")" "$(file_mode "$f")"
     fi
@@ -991,17 +973,17 @@ do_detail() {
   echo "  对外端口：${PUBLIC_PORT:-$PORT}（监听端口 $PORT）"
   echo "  客户端地址：$HOSTS"
   echo "  节点名称：$NODE_NAME"
-  echo "  uuid：$UUID"
+  echo "  密钥指纹：$(hash_hex "$KEY" | cut -c1-32)…（统一密钥，TCP 认证与 NUDP 共用）"
   echo
   echo "${C_B}安全与传输${C_0}"
   if [ "$TRANSPORT" = nudp ]; then
-    echo "  传输：NUDP（UDP over TCP 承载 + PSK 双向认证 + ChaCha20-Poly1305）"
-    echo "  预共享密钥指纹（SHA-256 前 128 位）：$(hash_hex "$NUDP_KEY" | cut -c1-32)…"
-    echo "  完整密钥：不显示；文件在 $CONF/nudp.key（权限 $(file_mode "$CONF/nudp.key")，$(file_size "$CONF/nudp.key") 字节）"
+    echo "  传输：NUDP（UDP over TCP 承载 + 统一密钥双向认证 + ChaCha20-Poly1305）"
+    echo "  完整密钥：不显示；文件在 $CONF/paw.key（权限 $(file_mode "$CONF/paw.key")，$(file_size "$CONF/paw.key") 字节）"
     echo "  说明：两端必须使用同一个密钥且客户端支持 NUDP；NUDP 仍使用 TCP 端口，不需要放行 UDP。"
     echo "  说明：NUDP 不提供 TLS / 前向保密，密钥泄露等于流量可被解密；对高敏感场景请使用 TCP + TLS。"
   else
     echo "  传输：TCP / TLS 1.3，加密模式：$TLS_MODE"
+    echo "  完整密钥：不显示；文件在 $CONF/paw.key（权限 $(file_mode "$CONF/paw.key")，$(file_size "$CONF/paw.key") 字节）"
     if [ -r "$CONF/cert.pem" ] && command -v openssl >/dev/null 2>&1; then
       echo "  证书主体：$(cert_field -subject | sed 's/^subject=//')"
       echo "  证书签发者：$(cert_field -issuer | sed 's/^issuer=//')"
@@ -1097,28 +1079,28 @@ do_check() {
     bad=$((bad + 1))
   fi
 
-  if [ "$TRANSPORT" = nudp ]; then
-    if validate nudpkey "$NUDP_KEY"; then
-      ok "NUDP：密钥格式有效（指纹 $(hash_hex "$NUDP_KEY" | cut -c1-16)…）"
+  if validate key "$KEY"; then
+    ok "密钥：格式有效（指纹 $(hash_hex "$KEY" | cut -c1-16)…）"
+  else
+    warn "密钥：格式不合法"
+    bad=$((bad + 1))
+  fi
+  if [ -f "$CONF/paw.key" ]; then
+    local kf mode
+    kf=$(tr -d '\r\n' <"$CONF/paw.key" 2>/dev/null || true)
+    mode=$(file_mode "$CONF/paw.key")
+    if [ "$kf" = "$KEY" ]; then
+      ok "密钥文件：与配置一致（$CONF/paw.key，权限 $mode）"
     else
-      warn "NUDP：密钥不合法"
-      bad=$((bad + 1))
-    fi
-    if [ -f "$CONF/nudp.key" ]; then
-      local kf mode
-      kf=$(tr -d '\r\n' <"$CONF/nudp.key" 2>/dev/null || true)
-      mode=$(file_mode "$CONF/nudp.key")
-      if [ "$kf" = "$NUDP_KEY" ]; then
-        ok "密钥文件：与配置一致（$CONF/nudp.key，权限 $mode）"
-      else
-        warn "密钥文件与当前配置不一致：$CONF/nudp.key（运行 nakisctl config 重写，或手动更新）"
-        notes=$((notes + 1))
-      fi
-      case "$mode" in 600|400) ;; *) warn "密钥文件权限是 $mode，建议 chmod 600 $CONF/nudp.key"; notes=$((notes + 1)) ;; esac
-    else
-      warn "密钥文件不存在：$CONF/nudp.key"
+      warn "密钥文件与当前配置不一致：$CONF/paw.key（运行 nakisctl config 重写，或手动更新）"
       notes=$((notes + 1))
     fi
+    case "$mode" in 600|400) ;; *) warn "密钥文件权限是 $mode，建议 chmod 600 $CONF/paw.key"; notes=$((notes + 1)) ;; esac
+  else
+    warn "密钥文件不存在：$CONF/paw.key"
+    notes=$((notes + 1))
+  fi
+  if [ "$TRANSPORT" = nudp ]; then
     if timesync_ok; then
       ok "校时：系统时间已同步（NUDP 依赖服务端时钟）"
     else
@@ -1275,13 +1257,13 @@ do_status() {
   echo "  程序版本：$("$BIN" version 2>/dev/null)"
   echo "  监听：$BIND:$PORT（本机 $(listening && echo 正在监听 || echo 未监听)）  对外端口：${PUBLIC_PORT:-$PORT}"
   if [ "$TRANSPORT" = nudp ]; then
-    echo "  传输：NUDP（PSK 双向认证 + ChaCha20-Poly1305；UDP over TCP，防火墙只需 TCP）"
-    echo "  密钥指纹：$(hash_hex "$NUDP_KEY" | cut -c1-16)…  密钥文件：$CONF/nudp.key（权限 $(file_mode "$CONF/nudp.key")）"
+    echo "  传输：NUDP（统一密钥双向认证 + ChaCha20-Poly1305；UDP over TCP，防火墙只需 TCP）"
   else
     echo "  传输：TCP / TLS 1.3  加密模式：$TLS_MODE  ECH：$([ "$ECH" = 1 ] && echo "开（$ECH_PUBLIC）" || echo 关)"
     [ "$TLS_MODE" = self ] && echo "  证书指纹：$(first_link_pin 2>/dev/null || true)"
   fi
-  echo "  地址：$HOSTS    节点名：$NODE_NAME    uuid：${UUID:0:8}…"
+  echo "  密钥指纹：$(hash_hex "$KEY" | cut -c1-16)…  密钥文件：$CONF/paw.key（权限 $(file_mode "$CONF/paw.key")）"
+  echo "  地址：$HOSTS    节点名：$NODE_NAME"
   echo "  配置目录：$CONF"
   if has_unit; then echo "  日志：journalctl -u $UNIT（或 $CTL logs）"; else echo "  日志：$(log_file)"; fi
   echo "  菜单：$CTL menu    详细配置：$CTL detail    体检：$CTL check"
@@ -1337,20 +1319,18 @@ menu_security() {
     echo
     echo "${C_B}安全与传输${C_0}"
     echo "  1) 切换传输方式（TCP / NUDP）"
-    echo "  2) 轮换 NUDP 预共享密钥"
-    echo "  3) 重新生成 uuid（所有旧链接失效）"
-    echo "  4) 重新生成自签证书"
-    echo "  5) 重新生成 ECH 密钥"
-    echo "  6) 同步自有证书（续期后）"
+    echo "  2) 重新生成统一密钥（所有旧链接失效）"
+    echo "  3) 重新生成自签证书"
+    echo "  4) 重新生成 ECH 密钥"
+    echo "  5) 同步自有证书（续期后）"
     echo "  0) 返回"
     read -r -p "请选择: " p </dev/tty || return 0
     case "$p" in
       1) do_transport; pause ;;
-      2) yesno "轮换后所有旧链接立刻失效，继续吗？" n && do_rotate_key; pause ;;
-      3) yesno "重新生成后所有旧链接立刻失效，继续吗？" n && do_uuid; pause ;;
-      4) yesno "重新生成后旧链接里的证书指纹失效，继续吗？" n && do_cert; pause ;;
-      5) yesno "重新生成后旧链接里的 ECH 配置失效，继续吗？" n && do_ech; pause ;;
-      6) do_sync_cert; pause ;;
+      2) yesno "重新生成后所有旧链接立刻失效，继续吗？" n && do_key; pause ;;
+      3) yesno "重新生成后旧链接里的证书指纹失效，继续吗？" n && do_cert; pause ;;
+      4) yesno "重新生成后旧链接里的 ECH 配置失效，继续吗？" n && do_ech; pause ;;
+      5) do_sync_cert; pause ;;
       0|q|"") return 0 ;;
       *) warn "请输入菜单里的编号" ;;
     esac
@@ -1445,12 +1425,11 @@ nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// �
   transport [tcp|nudp]  切换传输方式（不改地址等其它设置；切换后自动重建链接）
   decode <LINK> [FILE]  把 nakis:// 链接解析成 client.json（FILE 可保存）
   nodes <FILE|URL> [-n N]  查看订阅节点；-n N 输出第 N 个节点的 client.json
-  rotate-key   重新生成 NUDP 预共享密钥（仅 NUDP 模式；旧链接立刻失效）
+  key          重新生成统一密钥（TCP 认证与 NUDP 共用；旧链接立刻失效）
   timesync     检查并配置系统校时服务（NUDP 依赖服务端时钟；搭建 NUDP 时会自动调用）
   start | stop | restart | status
   logs [-f]    查看日志，-f 持续跟随
   update       拉最新源码并重新编译，保留全部配置
-  uuid         重新生成 uuid（旧链接立刻失效）
   cert         重新生成自签证书（旧链接里的指纹会失效）
   ech          重新生成 ECH 密钥
   sync-cert    把你自己的证书重新复制进来（续期之后用）
@@ -1461,10 +1440,9 @@ nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// �
 无人值守：任何设置项都可以用 NAKIS_<名字> 环境变量给出，环境变量优先且不再询问：
   NAKIS_HOSTS=1.2.3.4,vpn.example.com  客户端连接地址（多个用逗号隔开，每个出一条链接）
   NAKIS_PORT=8443          监听端口            NAKIS_PUBLIC_PORT=443  对外端口（端口转发时才需要）
-  NAKIS_BIND=0.0.0.0       监听地址            NAKIS_UUID=<uuid>      不给就随机生成
+  NAKIS_BIND=0.0.0.0       监听地址            NAKIS_KEY=<base64>     统一密钥（32 字节 base64；不给就随机生成）
   NAKIS_NODE_NAME=nakis    客户端里显示的节点名
-  NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP + PSK，搭建时会自动配置校时服务）
-  NAKIS_NUDP_KEY=<base64>   NUDP 预共享密钥（32 字节标准 base64；不给自动生成）
+  NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP，搭建时会自动配置校时服务）
   NAKIS_TLS_MODE=self|own   TCP 加密方式      NAKIS_CERT_SRC=<证书> NAKIS_KEY_SRC=<私钥>
   NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
   NAKIS_DOH=<https://...>  逗号分隔的自定义 DoH（服务端解析目标域名用；空=内置）
@@ -1493,8 +1471,7 @@ main() {
     detail)    do_detail ;;
     firewall)  do_firewall ;;
     transport) do_transport "${1:-}" ;;
-    rotate-key) do_rotate_key ;;
-    timesync)  do_timesync ;;
+    key)       do_key ;;
     decode)    do_decode "${1:-}" "${2:-}" ;;
     nodes)     do_nodes "$@" ;;
     start)     is_installed || die "还没有安装"; load_settings; svc_start ;;
@@ -1503,7 +1480,6 @@ main() {
     status)    do_status ;;
     logs)      if [ "${1:-}" = -f ]; then follow_log; else show_log 80; fi ;;
     update)    do_update ;;
-    uuid)      do_uuid ;;
     cert)      do_cert ;;
     ech)       do_ech ;;
     sync-cert) do_sync_cert ;;
@@ -1725,7 +1701,7 @@ restart_and_report() {
 
 validate_settings() {
   local k val
-  for k in HOSTS PORT BIND UUID NODE_NAME TRANSPORT ECH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL; do
+  for k in HOSTS PORT BIND KEY NODE_NAME TRANSPORT ECH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL; do
     val=${!k}
     validate "$(kind_of "$k")" "$val" || die "设置不合法：$k=$val"
   done
@@ -1749,30 +1725,22 @@ validate_settings() {
       validate file "$KEY_SRC" || die "私钥文件读不了：${KEY_SRC:-（空）}"
     fi
   else
-    if [ -n "$NUDP_KEY" ]; then validate nudpkey "$NUDP_KEY" || die "NUDP 密钥不合法（需要 32 字节标准 base64）"; fi
+    :
   fi
 }
 
 apply_config() {
   mk_conf_dir
   [ -x "$BIN" ] || die "还没有安装程序，请先运行：nakisctl install"
+  if [ -z "$KEY" ]; then KEY=$(new_key); fi
   validate_settings
+  if ! printf '%s\n' "$KEY" | write_file "$CONF/paw.key" 600; then
+    die "写入密钥文件失败：$CONF/paw.key"
+  fi
+  rm -f "$CONF/nudp.key" 2>/dev/null || true
   if [ "$TRANSPORT" = nudp ]; then
-    if [ -z "$NUDP_KEY" ]; then
-      rm -f "$CONF/nudp.key"
-      "$BIN" key -out "$CONF/nudp.key" >/dev/null 2>&1 || die "生成 NUDP 密钥失败"
-      NUDP_KEY=$(tr -d '\r\n' <"$CONF/nudp.key" 2>/dev/null) || die "读取 NUDP 密钥失败"
-      validate nudpkey "$NUDP_KEY" || die "生成的 NUDP 密钥不合法"
-      chmod 600 "$CONF/nudp.key" 2>/dev/null || true
-    else
-      validate nudpkey "$NUDP_KEY" || die "NUDP 密钥不合法（需要 32 字节标准 base64）"
-      if ! printf '%s\n' "$NUDP_KEY" | write_file "$CONF/nudp.key" 600; then
-        die "写入 NUDP 密钥文件失败：$CONF/nudp.key"
-      fi
-    fi
-    ok "NUDP 密钥已就绪（$CONF/nudp.key，权限 600）"
+    ok "统一密钥已就绪（$CONF/paw.key，权限 600）"
   else
-    NUDP_KEY=; rm -f "$CONF/nudp.key" 2>/dev/null || true
     case "$TLS_MODE" in
       self)
         if [ ! -f "$CONF/cert.pem" ] || [ "${FORCE_CERT:-0}" = 1 ] || [ "$(cat "$CONF/cert.hosts" 2>/dev/null)" != "$HOSTS" ] || [ -f "$CONF/.own" ]; then
@@ -1827,21 +1795,13 @@ wizard() {
   [ -n "$HOSTS" ] || die "必须提供服务器地址（NAKIS_HOSTS=ip 或域名）"
   prompt PORT "监听端口"
   prompt NODE_NAME "节点名称（客户端里显示）"
-  if [ -z "$UUID" ]; then UUID=$(new_uuid); fi
-  if env_set UUID || [ "$ADVANCED" = 1 ] || ! interactive; then
-    prompt UUID "uuid（回车保持不变；想换就粘贴你自己的）"
-  fi
 
   choose TRANSPORT "传输方式：" \
-    "tcp 标准 TCP + TLS（默认，兼容已有客户端）" \
-    "nudp UDP over TCP（PSK 双向认证，无需证书；仍是 TCP 端口）"
-  if [ "$TRANSPORT" = nudp ]; then
-    if [ -z "$NUDP_KEY" ]; then
-      say "NUDP 密钥会自动生成；客户端只需导入链接（链接里已带密钥）。"
-    else
-      say "将保留当前 NUDP 密钥；要换密钥可进入高级设置，或之后运行 nakisctl rotate-key。"
-    fi
-  fi
+    "tcp 标准 TCP + TLS（默认）" \
+    "nudp UDP over TCP（统一密钥双向认证，无需证书；仍是 TCP 端口）"
+  if [ -z "$KEY" ]; then KEY=$(new_key); fi
+  prompt KEY "统一密钥（TCP 认证与 NUDP 共用；回车保持，粘贴自己的，输入 - 重新生成）" opt
+  if [ -z "$KEY" ]; then KEY=$(new_key); fi
 
   if interactive && [ "$ADVANCED" != 1 ]; then
     echo
@@ -1852,12 +1812,7 @@ wizard() {
     echo "${C_B}—— 高级参数 ——${C_0}${C_D}（直接回车保留当前值）${C_0}"
   fi
 
-  if [ "$TRANSPORT" = nudp ]; then
-    wiz_field NUDP_KEY "NUDP 预共享密钥（留空自动生成或沿用；输入 - 重新生成）" opt
-    if [ -z "$NUDP_KEY" ] && [ "$ADVANCED" = 1 ]; then
-      say "将自动生成新的 NUDP 密钥"
-    fi
-  else
+  if [ "$TRANSPORT" != nudp ]; then
     wiz_choose TLS_MODE "传输加密方式：" \
       "self 自签证书（推荐，链接里自带证书指纹，无需域名）" \
       "own 使用你自己的证书（域名 + 受信任证书，如 Let's Encrypt）"

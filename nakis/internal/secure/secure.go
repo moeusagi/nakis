@@ -23,24 +23,24 @@ import (
 	"github.com/n-yarvex/nakis/internal/config"
 )
 
-type ClientOptions struct {
+type ClientKit struct {
 	ServerName string
 	Pins       []string
 	ECHConfig  string
 }
 
-type ServerOptions struct {
+type ServerKit struct {
 	CertFile string
 	KeyFile  string
-	ECHKeys  []config.ECHKey
+	ECHKeys  []config.ECH
 }
 
-func PinOf(cert *x509.Certificate) string {
+func Pin(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	return hex.EncodeToString(sum[:])
 }
 
-func normalizePin(p string) (string, error) {
+func cleanPin(p string) (string, error) {
 	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
 	if raw, err := hex.DecodeString(p); err != nil || len(raw) != sha256.Size {
 		return "", fmt.Errorf("pin %q is not a sha256 hex digest", p)
@@ -48,7 +48,7 @@ func normalizePin(p string) (string, error) {
 	return p, nil
 }
 
-func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
+func ClientTLS(o ClientKit) (*tls.Config, error) {
 	cfg := &tls.Config{
 		ServerName:         o.ServerName,
 		MinVersion:         tls.VersionTLS13,
@@ -75,7 +75,7 @@ func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 	}
 	pins := make(map[string]struct{}, len(o.Pins))
 	for _, p := range o.Pins {
-		n, err := normalizePin(p)
+		n, err := cleanPin(p)
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +90,7 @@ func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 		if err != nil {
 			return err
 		}
-		if _, ok := pins[PinOf(leaf)]; !ok {
+		if _, ok := pins[Pin(leaf)]; !ok {
 			return errors.New("server certificate does not match any tls_pins entry")
 		}
 		return nil
@@ -98,7 +98,7 @@ func TLSClientConfig(o ClientOptions) (*tls.Config, error) {
 	return cfg, nil
 }
 
-func TLSServerConfig(o ServerOptions) (*tls.Config, error) {
+func ServerTLS(o ServerKit) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(o.CertFile, o.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("load tls_cert/tls_key: %w", err)
@@ -140,7 +140,7 @@ type ECHKit struct {
 	PrivateKey string
 }
 
-func NewECH(publicName string, id byte) (*ECHKit, error) {
+func HatchECH(publicName string, id byte) (*ECHKit, error) {
 	if publicName == "" || len(publicName) > 255 {
 		return nil, errors.New("public name must be 1-255 bytes")
 	}
@@ -174,7 +174,7 @@ func NewECH(publicName string, id byte) (*ECHKit, error) {
 	return &ECHKit{ConfigList: enc(list), Config: enc(conf), PrivateKey: enc(priv.Bytes())}, nil
 }
 
-func NewCert(names ...string) (certPEM, keyPEM []byte, pin string, err error) {
+func HatchCert(names ...string) (certPEM, keyPEM []byte, pin string, err error) {
 	if len(names) == 0 {
 		return nil, nil, "", errors.New("at least one name is required")
 	}
@@ -215,7 +215,7 @@ func NewCert(names ...string) (certPEM, keyPEM []byte, pin string, err error) {
 	}
 	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	return certPEM, keyPEM, PinOf(leaf), nil
+	return certPEM, keyPEM, Pin(leaf), nil
 }
 
-func NormalizePin(p string) (string, error) { return normalizePin(p) }
+func CleanPin(p string) (string, error) { return cleanPin(p) }

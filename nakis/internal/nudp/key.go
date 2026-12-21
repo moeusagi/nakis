@@ -3,38 +3,12 @@ package nudp
 import (
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/paw"
 )
-
-const (
-	KeySize  = 32
-	UUIDSize = 16
-)
-
-type Key [KeySize]byte
-
-func ParseKey(s string) (Key, error) {
-	var k Key
-	if s == "" {
-		return k, errors.New("nudp_key is empty")
-	}
-	raw, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		return k, fmt.Errorf("nudp_key: invalid base64: %w", err)
-	}
-	if len(raw) != KeySize {
-		return k, fmt.Errorf("nudp_key: want %d bytes, got %d", KeySize, len(raw))
-	}
-	copy(k[:], raw)
-	if k == (Key{}) {
-		return k, errors.New("nudp_key must not be all zero")
-	}
-	return k, nil
-}
 
 func epochOf(t time.Time) uint64 {
 	sec := t.Unix()
@@ -67,15 +41,12 @@ func hmacSum(key []byte, parts ...[]byte) [32]byte {
 	return out
 }
 
-func deriveAuthKey(key Key, uuid []byte) ([32]byte, error) {
+func makeAuthKey(k paw.Key) ([32]byte, error) {
 	var zero [32]byte
-	if key == (Key{}) {
+	if k.Zero() {
 		return zero, errors.New("nudp: key must not be all zero")
 	}
-	if len(uuid) != UUIDSize {
-		return zero, errors.New("nudp: uuid must be 16 bytes")
-	}
-	return hmacSum(key[:], []byte(labelAuth), uuid), nil
+	return k.Knead(labelAuth), nil
 }
 
 func epochKey(authKey [32]byte, epoch uint64) [32]byte {

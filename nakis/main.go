@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -21,6 +19,7 @@ import (
 
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/link"
+	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/runtime"
 	"github.com/n-yarvex/nakis/internal/secure"
 )
@@ -35,7 +34,7 @@ usage:
   nakis server -c server.json [-v]     run the tunnel server
   nakis cert   -name HOST [-out DIR]   make a self-signed certificate and print its pin
   nakis ech    -public-name HOST [-out DIR]  make an ECH key pair and print config snippets
-  nakis key    [-out FILE]             make a NUDP pre-shared key and print config snippets
+  nakis key    [-out FILE]             make a pre-shared key and print config snippets
   nakis link   -c client.json [-name N]      turn a client config into a nakis:// link
   nakis link   -s server.json -host H [-nopin] [-name N]  make a share link for a server
   nakis link   -d LINK                       decode a link into client.json
@@ -50,19 +49,19 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "client":
-		runClient(os.Args[2:])
+		beClient(os.Args[2:])
 	case "server":
-		runServer(os.Args[2:])
+		beServer(os.Args[2:])
 	case "cert":
-		runCert(os.Args[2:])
+		makeCert(os.Args[2:])
 	case "ech":
-		runECH(os.Args[2:])
+		makeECH(os.Args[2:])
 	case "key":
-		runKey(os.Args[2:])
+		makeKey(os.Args[2:])
 	case "link":
-		runLink(os.Args[2:])
+		makeLink(os.Args[2:])
 	case "sub":
-		runSub(os.Args[2:])
+		makeSub(os.Args[2:])
 	case "version", "-version", "--version":
 		fmt.Println(version)
 	default:
@@ -71,7 +70,7 @@ func main() {
 	}
 }
 
-func setup(name string, args []string, fallback string, extra func(*flag.FlagSet)) (string, *slog.Logger, *slog.LevelVar, bool, context.Context, context.CancelFunc) {
+func prep(name string, args []string, fallback string, extra func(*flag.FlagSet)) (string, *slog.Logger, *slog.LevelVar, bool, context.Context, context.CancelFunc) {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	path := fs.String("c", fallback, "path to json config file")
 	verbose := fs.Bool("v", false, "verbose logging")
@@ -89,48 +88,48 @@ func setup(name string, args []string, fallback string, extra func(*flag.FlagSet
 	return *path, logger, level, *verbose, ctx, stop
 }
 
-func die(logger *slog.Logger, msg string, err error) {
+func oops(logger *slog.Logger, msg string, err error) {
 	logger.Error(msg, "err", err)
 	os.Exit(1)
 }
 
-func applyLevel(lv *slog.LevelVar, forced bool, name string) {
+func purr(lv *slog.LevelVar, forced bool, name string) {
 	if forced {
 		return
 	}
-	if l, err := config.ParseLevel(name); err == nil {
+	if l, err := config.ReadLevel(name); err == nil {
 		lv.Set(l)
 	}
 }
 
-func runClient(args []string) {
+func beClient(args []string) {
 	var linkText, listen *string
-	path, logger, level, forced, ctx, stop := setup("client", args, "/etc/nakis/client.json", func(fs *flag.FlagSet) {
+	path, logger, level, forced, ctx, stop := prep("client", args, "/etc/nakis/client.json", func(fs *flag.FlagSet) {
 		linkText = fs.String("l", "", "nakis:// link to use instead of a config file")
 		listen = fs.String("listen", "", "listen address when using -l")
 	})
 	defer stop()
-	var cfg config.ClientConfig
+	var cfg config.Client
 	var err error
 	if *linkText != "" {
-		var node link.Node
-		if node, err = link.ParseLink(*linkText); err != nil {
-			die(logger, "リンクを読めなかったよ", err)
+		var node link.Bud
+		if node, err = link.ReadLink(*linkText); err != nil {
+			oops(logger, "リンクを読めなかったよ", err)
 		}
 		cfg = node.Config
 		if *listen != "" {
-			cfg.Listen = config.FixListen(*listen)
+			cfg.Listen = config.MendListen(*listen)
 			if err := cfg.Tidy(); err != nil {
-				die(logger, "listen の指定を読めなかったよ", err)
+				oops(logger, "listen の指定を読めなかったよ", err)
 			}
 		}
-	} else if cfg, err = config.LoadClient(path); err != nil {
-		die(logger, "クライアント設定を読めなかったよ", err)
+	} else if cfg, err = config.ReadClient(path); err != nil {
+		oops(logger, "クライアント設定を読めなかったよ", err)
 	}
-	applyLevel(level, forced, cfg.LogLevel)
-	k, err := runtime.NewKitten(cfg, logger)
+	purr(level, forced, cfg.LogLevel)
+	k, err := runtime.Hatch(cfg, logger)
 	if err != nil {
-		die(logger, "クライアントの準備に失敗したよ", err)
+		oops(logger, "クライアントの準備に失敗したよ", err)
 	}
 	k.Start()
 	serveErr := k.ServeSOCKS5(ctx, cfg.Listen)
@@ -144,17 +143,17 @@ func runClient(args []string) {
 	logger.Info("にゃ～クライアントお仕事終わり、また明日ね")
 }
 
-func runServer(args []string) {
-	path, logger, level, forced, ctx, stop := setup("server", args, "/etc/nakis/server.json", nil)
+func beServer(args []string) {
+	path, logger, level, forced, ctx, stop := prep("server", args, "/etc/nakis/server.json", nil)
 	defer stop()
-	cfg, err := config.LoadServer(path)
+	cfg, err := config.ReadServer(path)
 	if err != nil {
-		die(logger, "サーバー設定を読めなかったよ", err)
+		oops(logger, "サーバー設定を読めなかったよ", err)
 	}
-	applyLevel(level, forced, cfg.LogLevel)
-	l, err := runtime.NewLair(cfg, logger)
+	purr(level, forced, cfg.LogLevel)
+	l, err := runtime.Burrow(cfg, logger)
 	if err != nil {
-		die(logger, "サーバーの準備に失敗したよ", err)
+		oops(logger, "サーバーの準備に失敗したよ", err)
 	}
 	serveErr := l.ListenAndServe(ctx)
 	if serveErr != nil {
@@ -164,7 +163,7 @@ func runServer(args []string) {
 	logger.Info("にゃんこ屋サーバーお仕事おわり、お疲れさま")
 }
 
-func runCert(args []string) {
+func makeCert(args []string) {
 	fs := flag.NewFlagSet("cert", flag.ExitOnError)
 	name := fs.String("name", "", "host name or IP the client will connect to (comma separated)")
 	out := fs.String("out", ".", "directory for cert.pem and key.pem")
@@ -179,7 +178,7 @@ func runCert(args []string) {
 			names = append(names, n)
 		}
 	}
-	certPEM, keyPEM, pin, err := secure.NewCert(names...)
+	certPEM, keyPEM, pin, err := secure.HatchCert(names...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cert:", err)
 		os.Exit(1)
@@ -201,7 +200,7 @@ func runCert(args []string) {
 		filepath.Join(*out, "cert.pem"), filepath.Join(*out, "key.pem"), pin)
 }
 
-func runECH(args []string) {
+func makeECH(args []string) {
 	fs := flag.NewFlagSet("ech", flag.ExitOnError)
 	public := fs.String("public-name", "", "outer SNI that on-path observers will see")
 	id := fs.Int("id", 1, "ECH config id (0-255)")
@@ -215,13 +214,13 @@ func runECH(args []string) {
 		fmt.Fprintln(os.Stderr, "ech: -public-name is required")
 		os.Exit(2)
 	}
-	kit, err := secure.NewECH(*public, byte(*id))
+	kit, err := secure.HatchECH(*public, byte(*id))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ech:", err)
 		os.Exit(1)
 	}
 	if *out != "" {
-		keys, _ := json.Marshal([]config.ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}})
+		keys, _ := json.Marshal([]config.ECH{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}})
 		if err := os.MkdirAll(*out, 0o755); err != nil {
 			fmt.Fprintln(os.Stderr, "ech:", err)
 			os.Exit(1)
@@ -236,43 +235,35 @@ func runECH(args []string) {
 		}
 		return
 	}
-	server, _ := json.MarshalIndent([]config.ECHKey{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
+	server, _ := json.MarshalIndent([]config.ECH{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
 	fmt.Printf("server.json:\n  \"ech_keys\": %s\n\nclient.json:\n  \"ech_config\": %q\n", server, kit.ConfigList)
 }
 
-func runKey(args []string) {
+func makeKey(args []string) {
 	fs := flag.NewFlagSet("key", flag.ExitOnError)
 	out := fs.String("out", "", "write the base64 key to this file instead of printing snippets")
 	_ = fs.Parse(args)
-	var raw [32]byte
+	var k paw.Key
 	for {
-		if _, err := rand.Read(raw[:]); err != nil {
-			fmt.Fprintln(os.Stderr, "key:", err)
-			os.Exit(1)
-		}
-		zero := true
-		for _, b := range raw {
-			if b != 0 {
-				zero = false
-				break
-			}
-		}
-		if !zero {
+		var err error
+		if k, err = paw.Hatch(); err == nil {
 			break
 		}
+		fmt.Fprintln(os.Stderr, "key:", err)
+		os.Exit(1)
 	}
-	key := base64.StdEncoding.EncodeToString(raw[:])
+	text := k.String()
 	if *out != "" {
-		if err := os.WriteFile(*out, []byte(key+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(*out, []byte(text+"\n"), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, "key:", err)
 			os.Exit(1)
 		}
 		return
 	}
-	fmt.Printf("server.json:\n  \"transport\": \"nudp\",\n  \"nudp_key\": %q\n\nclient.json:\n  \"transport\": \"nudp\",\n  \"nudp_key\": %q\n", key, key)
+	fmt.Printf("server.json:\n  \"key\": %q\n\nclient.json:\n  \"key\": %q\n", text, text)
 }
 
-func runLink(args []string) {
+func makeLink(args []string) {
 	fs := flag.NewFlagSet("link", flag.ExitOnError)
 	cpath := fs.String("c", "", "client.json to encode")
 	spath := fs.String("s", "", "server.json to make a share link from")
@@ -289,7 +280,7 @@ func runLink(args []string) {
 	}
 	switch {
 	case *dec != "":
-		node, err := link.ParseLink(*dec)
+		node, err := link.ReadLink(*dec)
 		if err != nil {
 			fail(err)
 		}
@@ -298,7 +289,7 @@ func runLink(args []string) {
 		if *host == "" {
 			fail(errors.New("-host is required with -s"))
 		}
-		sc, err := config.LoadServer(*spath)
+		sc, err := config.ReadServer(*spath)
 		if err != nil {
 			fail(err)
 		}
@@ -306,7 +297,7 @@ func runLink(args []string) {
 		if serverName == "" && net.ParseIP(*host) == nil {
 			serverName = *host
 		}
-		cc, err := link.LinkFromServer(sc, *host, serverName, *port)
+		cc, err := link.MakeBud(sc, *host, serverName, *port)
 		if err != nil {
 			fail(err)
 		}
@@ -316,17 +307,17 @@ func runLink(args []string) {
 				fail(err)
 			}
 		}
-		out, err := link.FormatLink(cc, *name)
+		out, err := link.MakeLink(cc, *name)
 		if err != nil {
 			fail(err)
 		}
 		fmt.Println(out)
 	case *cpath != "":
-		cc, err := config.LoadClient(*cpath)
+		cc, err := config.ReadClient(*cpath)
 		if err != nil {
 			fail(err)
 		}
-		out, err := link.FormatLink(cc, *name)
+		out, err := link.MakeLink(cc, *name)
 		if err != nil {
 			fail(err)
 		}
@@ -336,15 +327,36 @@ func runLink(args []string) {
 	}
 }
 
-func printClientJSON(n link.Node) {
+func printClientJSON(n link.Bud) {
 	out, _ := json.MarshalIndent(n.Config, "", "  ")
 	fmt.Println(string(out))
 }
 
-func runSub(args []string) {
+func foldArgs(args []string) []string {
+	var marks, rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-n" || a == "--n" {
+			marks = append(marks, a)
+			if i+1 < len(args) {
+				i++
+				marks = append(marks, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			marks = append(marks, a)
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return append(marks, rest...)
+}
+
+func makeSub(args []string) {
 	fs := flag.NewFlagSet("sub", flag.ExitOnError)
 	index := fs.Int("n", 0, "print node number N (1-based) as client.json")
-	_ = fs.Parse(args)
+	_ = fs.Parse(foldArgs(args))
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "sub: give a file path or an http(s) URL")
 		os.Exit(2)
@@ -370,7 +382,7 @@ func runSub(args []string) {
 		fmt.Fprintln(os.Stderr, "sub:", err)
 		os.Exit(1)
 	}
-	nodes, errs := link.ParseSubscription(body)
+	nodes, errs := link.ReadSub(body)
 	for _, e := range errs {
 		fmt.Fprintln(os.Stderr, "sub: skipped:", e)
 	}

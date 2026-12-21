@@ -16,22 +16,21 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/n-yarvex/nakis/internal/nudp"
+	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/protocol"
 )
 
-type ECHKey struct {
+type ECH struct {
 	Config string `json:"config"`
 	Key    string `json:"key"`
 	Retry  bool   `json:"retry"`
 }
 
-type ClientConfig struct {
+type Client struct {
 	Listen      string   `json:"listen"`
 	Server      string   `json:"server"`
-	UUID        string   `json:"uuid"`
+	Key         string   `json:"key"`
 	Transport   string   `json:"transport"`
-	NUDPKey     string   `json:"nudp_key"`
 	NUDPSplit   bool     `json:"nudp_split"`
 	LogLevel    string   `json:"log_level"`
 	SNI         string   `json:"sni"`
@@ -47,16 +46,15 @@ type ClientConfig struct {
 	ShapeUp     [][2]int `json:"shape_up"`
 }
 
-type ServerConfig struct {
+type Server struct {
 	Listen     string   `json:"listen"`
-	UUID       string   `json:"uuid"`
+	Key        string   `json:"key"`
 	Transport  string   `json:"transport"`
-	NUDPKey    string   `json:"nudp_key"`
 	DoH        []string `json:"doh"`
 	LogLevel   string   `json:"log_level"`
 	TLSCert    string   `json:"tls_cert"`
 	TLSKey     string   `json:"tls_key"`
-	ECHKeys    []ECHKey `json:"ech_keys"`
+	ECHKeys    []ECH    `json:"ech_keys"`
 	MaxStreams int      `json:"max_streams"`
 	Window     int      `json:"window"`
 	MaxWindow  int      `json:"max_window"`
@@ -65,8 +63,8 @@ type ServerConfig struct {
 	ShapeUp    [][2]int `json:"shape_up"`
 }
 
-func DefaultClient() ClientConfig {
-	return ClientConfig{
+func CozyClient() Client {
+	return Client{
 		Transport:   "tcp",
 		MaxCarriers: 32,
 		MaxStreams:  128,
@@ -79,8 +77,8 @@ func DefaultClient() ClientConfig {
 	}
 }
 
-func DefaultServer() ServerConfig {
-	return ServerConfig{
+func CozyServer() Server {
+	return Server{
 		Transport:  "tcp",
 		MaxStreams: 1024,
 		Window:     256 << 10,
@@ -108,23 +106,23 @@ func decode(path string, dst any) error {
 	return nil
 }
 
-func LoadClient(path string) (ClientConfig, error) {
-	cfg := DefaultClient()
+func ReadClient(path string) (Client, error) {
+	cfg := CozyClient()
 	if err := decode(path, &cfg); err != nil {
 		return cfg, err
 	}
 	return cfg, cfg.Tidy()
 }
 
-func LoadServer(path string) (ServerConfig, error) {
-	cfg := DefaultServer()
+func ReadServer(path string) (Server, error) {
+	cfg := CozyServer()
 	if err := decode(path, &cfg); err != nil {
 		return cfg, err
 	}
 	return cfg, cfg.Tidy()
 }
 
-func FixListen(addr string) string {
+func MendListen(addr string) string {
 	if _, _, err := net.SplitHostPort(addr); err == nil {
 		return addr
 	}
@@ -151,7 +149,7 @@ func normHost(h string) (string, error) {
 		return a.String(), nil
 	}
 	h = strings.TrimSuffix(h, ".")
-	if !protocol.ValidHostname(h) {
+	if !protocol.GoodName(h) {
 		return "", fmt.Errorf("host %q is not a valid name", h)
 	}
 	return strings.ToLower(h), nil
@@ -210,13 +208,15 @@ func normServers(list string) (string, error) {
 	return strings.Join(out, ","), nil
 }
 
-func (c *ClientConfig) Tidy() error {
+func (c *Client) Tidy() error {
 	if c.Server == "" {
 		return errors.New("server is required")
 	}
-	if _, err := protocol.ParseUUID(c.UUID); err != nil {
-		return fmt.Errorf("uuid: %w", err)
+	k, err := paw.Pick(c.Key)
+	if err != nil {
+		return fmt.Errorf("key: %w", err)
 	}
+	c.Key = k.String()
 	servers, err := normServers(c.Server)
 	if err != nil {
 		return err
@@ -229,27 +229,27 @@ func (c *ClientConfig) Tidy() error {
 	if c.Transport != "tcp" && c.Transport != "nudp" {
 		return fmt.Errorf("transport must be \"tcp\" or \"nudp\", got %q", c.Transport)
 	}
-	c.Listen = FixListen(c.Listen)
+	c.Listen = MendListen(c.Listen)
 	if err := normListen(c.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	if err := checkRange("max_carriers", c.MaxCarriers, 1, 256); err != nil {
+	if err := okRange("max_carriers", c.MaxCarriers, 1, 256); err != nil {
 		return err
 	}
-	if err := checkRange("max_streams", c.MaxStreams, 1, 8192); err != nil {
+	if err := okRange("max_streams", c.MaxStreams, 1, 8192); err != nil {
 		return err
 	}
-	if err := checkRange("window", c.Window, 16<<10, 256<<20); err != nil {
+	if err := okRange("window", c.Window, 16<<10, 256<<20); err != nil {
 		return err
 	}
-	if err := checkRange("max_window", c.MaxWindow, c.Window, 256<<20); err != nil {
+	if err := okRange("max_window", c.MaxWindow, c.Window, 256<<20); err != nil {
 		return err
+	}
+	if c.Transport == "tcp" && c.NUDPSplit {
+		return errors.New("nudp_split needs transport \"nudp\"")
 	}
 	switch c.Transport {
 	case "tcp":
-		if c.NUDPKey != "" || c.NUDPSplit {
-			return errors.New("nudp fields need transport \"nudp\"")
-		}
 		if c.SNI != "" {
 			if c.SNI, err = normHost(c.SNI); err != nil {
 				return fmt.Errorf("sni: %w", err)
@@ -259,7 +259,7 @@ func (c *ClientConfig) Tidy() error {
 			return errors.New("tls needs \"sni\" or \"tls_pins\"")
 		}
 		for i, p := range c.TLSPins {
-			n, err := normalizePin(p)
+			n, err := cleanPin(p)
 			if err != nil {
 				return fmt.Errorf("tls_pins[%d]: %w", i, err)
 			}
@@ -274,13 +274,13 @@ func (c *ClientConfig) Tidy() error {
 		if c.ECHConfig != "" && c.SNI == "" {
 			return errors.New("ech needs \"sni\"")
 		}
-		if err := checkRange("send_pack", c.SendPack, 1024, 65535); err != nil {
+		if err := okRange("send_pack", c.SendPack, 1024, 65535); err != nil {
 			return err
 		}
-		if err := checkRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
+		if err := okRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
 			return err
 		}
-		if err := checkShape(c.ShapeUp); err != nil {
+		if err := shapeOK(c.ShapeUp); err != nil {
 			return err
 		}
 	case "nudp":
@@ -290,22 +290,21 @@ func (c *ClientConfig) Tidy() error {
 		if c.SendPack != 20<<10 || c.SendTail != 512 || len(c.ShapeUp) != 0 {
 			return errors.New("send_pack, send_tail and shape_up are not supported with transport \"nudp\"")
 		}
-		if _, err := nudp.ParseKey(c.NUDPKey); err != nil {
-			return err
-		}
 		c.MaxCarriers = 1
 	}
-	if err := checkDoH(c.DoH); err != nil {
+	if err := dohOK(c.DoH); err != nil {
 		return err
 	}
-	_, err = ParseLevel(c.LogLevel)
+	_, err = ReadLevel(c.LogLevel)
 	return err
 }
 
-func (s *ServerConfig) Tidy() error {
-	if _, err := protocol.ParseUUID(s.UUID); err != nil {
-		return fmt.Errorf("uuid: %w", err)
+func (s *Server) Tidy() error {
+	key, err := paw.Pick(s.Key)
+	if err != nil {
+		return fmt.Errorf("key: %w", err)
 	}
+	s.Key = key.String()
 	s.Transport = strings.ToLower(strings.TrimSpace(s.Transport))
 	if s.Transport == "" {
 		s.Transport = "tcp"
@@ -313,7 +312,7 @@ func (s *ServerConfig) Tidy() error {
 	if s.Transport != "tcp" && s.Transport != "nudp" {
 		return fmt.Errorf("transport must be \"tcp\" or \"nudp\", got %q", s.Transport)
 	}
-	s.Listen = FixListen(s.Listen)
+	s.Listen = MendListen(s.Listen)
 	if err := normListen(s.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
@@ -322,30 +321,27 @@ func (s *ServerConfig) Tidy() error {
 			return fmt.Errorf("listen: port must be 1-65535")
 		}
 	}
-	if _, err := ParseLevel(s.LogLevel); err != nil {
+	if _, err := ReadLevel(s.LogLevel); err != nil {
 		return err
 	}
-	if err := checkRange("max_streams", s.MaxStreams, 1, 8192); err != nil {
+	if err := okRange("max_streams", s.MaxStreams, 1, 8192); err != nil {
 		return err
 	}
-	if err := checkRange("window", s.Window, 16<<10, 256<<20); err != nil {
+	if err := okRange("window", s.Window, 16<<10, 256<<20); err != nil {
 		return err
 	}
-	if err := checkRange("max_window", s.MaxWindow, s.Window, 256<<20); err != nil {
+	if err := okRange("max_window", s.MaxWindow, s.Window, 256<<20); err != nil {
 		return err
 	}
 	switch s.Transport {
 	case "tcp":
-		if s.NUDPKey != "" {
-			return errors.New("nudp_key needs transport \"nudp\"")
-		}
-		if err := checkRange("send_pack", s.SendPack, 1024, 65535); err != nil {
+		if err := okRange("send_pack", s.SendPack, 1024, 65535); err != nil {
 			return err
 		}
-		if err := checkRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
+		if err := okRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
 			return err
 		}
-		if err := checkShape(s.ShapeUp); err != nil {
+		if err := shapeOK(s.ShapeUp); err != nil {
 			return err
 		}
 		for i, k := range s.ECHKeys {
@@ -368,17 +364,14 @@ func (s *ServerConfig) Tidy() error {
 		if s.SendPack != 32<<10 || s.SendTail != 512 || len(s.ShapeUp) != 0 {
 			return errors.New("send_pack, send_tail and shape_up are not supported with transport \"nudp\"")
 		}
-		if _, err := nudp.ParseKey(s.NUDPKey); err != nil {
-			return err
-		}
 	}
-	if err := checkDoH(s.DoH); err != nil {
+	if err := dohOK(s.DoH); err != nil {
 		return err
 	}
 	return nil
 }
 
-func ParseLevel(name string) (slog.Level, error) {
+func ReadLevel(name string) (slog.Level, error) {
 	var l slog.Level
 	if name == "" {
 		return slog.LevelInfo, nil
@@ -389,11 +382,11 @@ func ParseLevel(name string) (slog.Level, error) {
 	return l, nil
 }
 
-func NormServers(list string) (string, error) { return normServers(list) }
-func NormHost(h string) (string, error)       { return normHost(h) }
-func NormServer(s string) (string, error)     { return normServer(s) }
+func CleanServers(list string) (string, error) { return normServers(list) }
+func CleanHost(h string) (string, error)       { return normHost(h) }
+func CleanServer(s string) (string, error)     { return normServer(s) }
 
-func normalizePin(p string) (string, error) {
+func cleanPin(p string) (string, error) {
 	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
 	raw, err := hex.DecodeString(p)
 	if err != nil || len(raw) != 32 {
@@ -402,14 +395,14 @@ func normalizePin(p string) (string, error) {
 	return p, nil
 }
 
-func checkRange(name string, v, lo, hi int) error {
+func okRange(name string, v, lo, hi int) error {
 	if v < lo || v > hi {
 		return fmt.Errorf("%s must be %d..%d, got %d", name, lo, hi, v)
 	}
 	return nil
 }
 
-func checkShape(plan [][2]int) error {
+func shapeOK(plan [][2]int) error {
 	if len(plan) > 8 {
 		return errors.New("shape_up supports at most 8 ranges")
 	}
@@ -421,7 +414,7 @@ func checkShape(plan [][2]int) error {
 	return nil
 }
 
-func checkDoH(list []string) error {
+func dohOK(list []string) error {
 	for _, s := range list {
 		u, err := url.Parse(s)
 		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || strings.TrimSpace(s) != s {

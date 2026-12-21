@@ -34,8 +34,8 @@ const (
 	acquireTimeoutDefault   = 10 * time.Second
 )
 
-func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Machine) nmux.Options {
-	o := scheduler.DefaultOptions()
+func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Tuner) nmux.Tune {
+	o := scheduler.HomeTune()
 	base := sendPack
 	if base <= 0 {
 		if up {
@@ -81,7 +81,7 @@ func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail 
 	} else {
 		o.Shape = scheduler.DefaultShape(up)
 	}
-	return nmux.Options{
+	return nmux.Tune{
 		Pacer:            o,
 		WriteTimeout:     writeTimeoutDefault,
 		InitialWindow:    window,
@@ -104,21 +104,21 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-func clientMuxOptions(cfg config.ClientConfig, tuner *autotune.Machine) nmux.Options {
+func clientMuxOptions(cfg config.Client, tuner *autotune.Tuner) nmux.Tune {
 	if cfg.Transport == "nudp" {
 		return packetMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, tuner)
 	}
 	return buildMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
-func serverMuxOptions(cfg config.ServerConfig, tuner *autotune.Machine) nmux.Options {
+func serverMuxOptions(cfg config.Server, tuner *autotune.Tuner) nmux.Tune {
 	if cfg.Transport == "nudp" {
 		return packetMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, tuner)
 	}
 	return buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
-func packetMuxOptions(up bool, maxStreams, window, maxWindow int, tuner *autotune.Machine) nmux.Options {
+func packetMuxOptions(up bool, maxStreams, window, maxWindow int, tuner *autotune.Tuner) nmux.Tune {
 	sendPack := 32 << 10
 	if up {
 		sendPack = 20 << 10
@@ -129,7 +129,7 @@ func packetMuxOptions(up bool, maxStreams, window, maxWindow int, tuner *autotun
 	return o
 }
 
-func dohLookup(r *doh.Resolver) func(context.Context, string) ([]net.IPAddr, error) {
+func dohLookup(r *doh.Cloud) func(context.Context, string) ([]net.IPAddr, error) {
 	return func(ctx context.Context, host string) ([]net.IPAddr, error) {
 		addrs, err := r.Lookup(ctx, host)
 		if err != nil {

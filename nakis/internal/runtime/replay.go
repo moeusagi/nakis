@@ -26,7 +26,7 @@ type replayConn struct {
 	mu  sync.Mutex
 	rmu sync.Mutex
 
-	cur        *nmux.Stream
+	cur        *nmux.Wisp
 	card       *carrier
 	started    bool
 	replayable bool
@@ -40,13 +40,13 @@ type replayConn struct {
 	wdl        time.Time
 }
 
-func newReplayConn(k *Kitten, ctx context.Context, addr []byte, st *nmux.Stream, c *carrier) *replayConn {
+func newReplayConn(k *Kitten, ctx context.Context, addr []byte, st *nmux.Wisp, c *carrier) *replayConn {
 	return &replayConn{k: k, ctx: ctx, addr: addr, cur: st, card: c}
 }
 
-func (c *replayConn) readReply(s *nmux.Stream) (int, error) {
+func (c *replayConn) readReply(s *nmux.Wisp) (int, error) {
 	cr := &countReader{r: s}
-	err := protocol.ReadReply(cr)
+	err := protocol.ReadMew(cr)
 	if err != nil {
 		var mew *protocol.MewError
 		if errors.As(err, &mew) {
@@ -205,13 +205,13 @@ func (c *replayConn) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c *replayConn) replay(failed *nmux.Stream, cause error) bool {
+func (c *replayConn) replay(failed *nmux.Wisp, cause error) bool {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	return c.retryLocked(failed, cause)
 }
 
-func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
+func (c *replayConn) retryLocked(failed *nmux.Wisp, cause error) bool {
 	c.mu.Lock()
 	if c.closed || c.answered || c.replays >= replayMaxTimes || (c.started && !c.replayable) {
 		c.mu.Unlock()
@@ -233,7 +233,7 @@ func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
 	if err := c.ctx.Err(); err != nil {
 		return false
 	}
-	ns, nc, err := c.k.openStream(c.ctx, nmux.KindStream, c.addr)
+	ns, nc, err := c.k.openWisp(c.ctx, nmux.KindFlow, c.addr)
 	if err != nil {
 		return false
 	}

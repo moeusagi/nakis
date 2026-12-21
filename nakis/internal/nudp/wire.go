@@ -5,8 +5,6 @@ import (
 )
 
 const (
-	Version = 2
-
 	magicSize   = 8
 	epochSize   = 8
 	seqSize     = 8
@@ -19,9 +17,9 @@ const (
 
 	epochWindow = 1
 
-	helloHeadSize = magicSize + 1 + epochSize + 1
+	helloHeadSize = magicSize + epochSize + 1
 	helloBodySize = sessionSize + nonceSize + proofSize
-	replyHeadSize = 1 + 1 + nonceSize + proofSize
+	replyHeadSize = 1 + nonceSize + proofSize
 	confirmSize   = proofSize
 
 	maxHandshakePad = 255

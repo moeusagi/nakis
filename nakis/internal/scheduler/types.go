@@ -5,33 +5,33 @@ import (
 	"time"
 )
 
-type Mode uint8
+type Mood uint8
 
 const (
-	ModeCalm Mode = iota
-	ModeInteractive
-	ModeMixed
-	ModeBulk
-	ModeConstrained
+	MoodCalm Mood = iota
+	MoodChatty
+	MoodMixed
+	MoodBulk
+	MoodTight
 )
 
-func (m Mode) String() string {
+func (m Mood) String() string {
 	switch m {
-	case ModeCalm:
+	case MoodCalm:
 		return "calm"
-	case ModeInteractive:
+	case MoodChatty:
 		return "interactive"
-	case ModeMixed:
+	case MoodMixed:
 		return "mixed"
-	case ModeBulk:
+	case MoodBulk:
 		return "bulk"
-	case ModeConstrained:
+	case MoodTight:
 		return "constrained"
 	}
 	return "?"
 }
 
-type Options struct {
+type Tune struct {
 	FloorBatch int
 	CeilBatch  int
 	StartBatch int
@@ -45,14 +45,14 @@ type Options struct {
 	Tail       int
 	Lull       time.Duration
 	Shape      []Range
-	Tuner      *autotune.Machine
+	Tuner      *autotune.Tuner
 	Window     int
 	MaxWindow  int
 	MaxStreams int
 }
 
-func DefaultOptions() Options {
-	return Options{
+func HomeTune() Tune {
+	return Tune{
 		FloorBatch: 8 << 10,
 		CeilBatch:  64 << 10,
 		StartBatch: 32 << 10,
@@ -68,15 +68,15 @@ func DefaultOptions() Options {
 	}
 }
 
-type Plan struct {
+type Idea struct {
 	Delay  time.Duration
 	Batch  int
 	Frame  int
 	Urgent bool
-	Mode   Mode
+	Mood   Mood
 }
 
-type Input struct {
+type Ask struct {
 	Queued  int
 	Urgent  int
 	Streams int
@@ -86,7 +86,7 @@ type Input struct {
 	Now     time.Time
 }
 
-type Sample struct {
+type Whiff struct {
 	Bytes   int
 	Queued  int
 	Urgent  int
@@ -100,8 +100,8 @@ type Sample struct {
 	Success bool
 }
 
-type Stat struct {
-	Mode       Mode
+type Tally struct {
+	Mood       Mood
 	Batch      int
 	Frame      int
 	Delay      time.Duration
