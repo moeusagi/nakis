@@ -185,10 +185,14 @@ func (st *Stream) Write(p []byte) (int, error) {
 	}
 	st.wlock.Lock()
 	defer st.wlock.Unlock()
+	if err := st.sess.Err(); err != nil {
+		return 0, err
+	}
 	st.mu.Lock()
 	if st.werr != nil {
+		err := st.werr
 		st.mu.Unlock()
-		return 0, st.werr
+		return 0, err
 	}
 	st.out, st.taken = p, 0
 	ready := st.credit > 0
@@ -197,26 +201,45 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.sess.schedule(st)
 	}
 	for {
-		err := st.wait(st.writable, &st.wdl)
+		cause := st.wait(st.writable, &st.wdl)
 		st.mu.Lock()
-		if err == nil {
-			err = st.werr
-		}
-		if len(st.out) == 0 || err != nil {
+		if werr := st.werr; werr != nil {
 			n := st.taken
-			if st.halfTimer != nil {
-				st.halfTimer.Stop()
-				st.halfTimer = nil
+			st.finishWriteLocked()
+			st.mu.Unlock()
+			return n, werr
+		}
+		if cause != nil {
+			n := st.taken
+			st.finishWriteLocked()
+			st.mu.Unlock()
+			if serr := st.sess.Err(); serr != nil {
+				return n, serr
 			}
-			st.out = nil
+			if n == len(p) && errors.Is(cause, os.ErrDeadlineExceeded) {
+				return n, nil
+			}
+			return n, cause
+		}
+		if len(st.out) == 0 {
+			n := st.taken
+			st.finishWriteLocked()
 			st.mu.Unlock()
 			if n == len(p) {
-				err = nil
+				return n, nil
 			}
-			return n, err
+			return n, io.ErrShortWrite
 		}
 		st.mu.Unlock()
 	}
+}
+
+func (st *Stream) finishWriteLocked() {
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
+	st.out = nil
 }
 
 func (st *Stream) take(b []byte, frame int) ([]byte, bool) {
@@ -243,8 +266,22 @@ func (st *Stream) CloseWrite() error {
 	defer st.wlock.Unlock()
 	st.mu.Lock()
 	if st.werr != nil {
+		werr, closed := st.werr, st.closed
+		already := !closed && st.finSent && errors.Is(werr, errWriteClosed)
 		st.mu.Unlock()
-		return nil
+		if already {
+			if err := st.sess.Err(); err != nil {
+				return err
+			}
+			return nil
+		}
+		if closed {
+			if errors.Is(werr, ErrReset) {
+				return ErrReset
+			}
+			return net.ErrClosed
+		}
+		return werr
 	}
 	st.werr, st.finSent = errWriteClosed, true
 	done := st.finRecv
@@ -264,11 +301,37 @@ func (st *Stream) CloseWrite() error {
 	}
 	st.mu.Unlock()
 	notify(st.writable)
-	st.sess.control(frameFin, st.id, nil, nil)
+	err := st.sess.control(frameFin, st.id, nil, nil)
+	if err == nil {
+		err = st.sess.Err()
+	}
+	if err != nil {
+		st.abortWith(err)
+		if finished {
+			st.sess.remove(st.id)
+		}
+		return err
+	}
 	if finished {
 		st.sess.remove(st.id)
 	}
 	return nil
+}
+
+func (st *Stream) abortWith(err error) {
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return
+	}
+	st.closed = true
+	st.finishWriteLocked()
+	st.rerr, st.werr = err, err
+	st.end(err)
+	st.releaseLocked(st.charged)
+	st.buf, st.off, st.dgrams = nil, 0, nil
+	st.mu.Unlock()
+	st.sess.remove(st.id)
 }
 
 // finishLocked marks a stream fully closed once both FIN directions have been
@@ -423,10 +486,8 @@ func (st *Stream) abort() {
 		return
 	}
 	st.closed = true
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
-	}
+	st.finishWriteLocked()
+	st.rerr, st.werr = ErrReset, ErrReset
 	st.end(ErrReset)
 	st.releaseLocked(st.charged)
 	st.buf, st.off, st.dgrams = nil, 0, nil
@@ -517,13 +578,11 @@ func (st *Stream) Abort() error {
 		return nil
 	}
 	st.closed = true
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
-	}
+	st.finishWriteLocked()
+	st.rerr, st.werr = ErrReset, ErrReset
 	st.end(ErrReset)
 	st.releaseLocked(st.charged)
-	st.buf, st.dgrams = nil, nil
+	st.buf, st.off, st.dgrams = nil, 0, nil
 	st.mu.Unlock()
 	st.sess.control(frameReset, st.id, nil, nil)
 	st.sess.remove(st.id)

@@ -257,7 +257,14 @@ func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
 		return false
 	}
 	if writeDone {
-		_ = ns.CloseWrite()
+		if err := ns.CloseWrite(); err != nil {
+			_ = ns.Abort()
+			return false
+		}
+	}
+	if nc == nil || !nc.alive() || nc.sess.Err() != nil {
+		_ = ns.Abort()
+		return false
 	}
 	_ = failed.Abort()
 	c.mu.Lock()
@@ -278,23 +285,28 @@ func (c *replayConn) CloseWrite() error {
 	defer c.wmu.Unlock()
 	c.mu.Lock()
 	c.writeDone = true
-	s := c.cur
 	c.mu.Unlock()
-	if s == nil {
-		return nil
-	}
-	if err := s.CloseWrite(); err != nil {
-		if c.retryLocked(s, err) {
-			c.mu.Lock()
-			s2 := c.cur
-			c.mu.Unlock()
-			if s2 != nil {
-				return s2.CloseWrite()
-			}
+	for {
+		c.mu.Lock()
+		s, card, closed := c.cur, c.card, c.closed
+		c.mu.Unlock()
+		if closed {
+			return net.ErrClosed
 		}
-		return err
+		if s == nil {
+			return nil
+		}
+		err := s.CloseWrite()
+		if err == nil && (card == nil || !card.alive() || card.sess.Err() != nil) {
+			err = net.ErrClosed
+		}
+		if err == nil {
+			return nil
+		}
+		if !c.retryLocked(s, err) {
+			return err
+		}
 	}
-	return nil
 }
 
 func (c *replayConn) Close() error {

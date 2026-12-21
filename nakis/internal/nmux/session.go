@@ -258,10 +258,17 @@ func (s *Session) end() {
 }
 
 func (s *Session) control(typ byte, id uint32, a, b []byte) error {
+	s.mu.Lock()
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return err
+	}
 	s.wmu.Lock()
 	s.urgent = appendFrame(s.urgent, typ, id, a, b)
 	abusive := len(s.urgent) > maxUrgent
 	s.wmu.Unlock()
+	s.mu.Unlock()
 	notify(s.wake)
 	if abusive {
 		s.fail(errProtocol)
@@ -509,7 +516,13 @@ func (s *Session) writeLoop() {
 					buf = s.batchFast(buf[:0])
 				}
 				if len(buf) == 0 {
-					continue
+					// Packet sessions normally have every stream on the
+					// no-coalesce queue. If a stream ever lands on the regular
+					// queue, still make progress instead of spinning here.
+					buf = s.batch(buf[:0], maxPayload+headerSize, maxPayload)
+					if len(buf) == 0 {
+						break
+					}
 				}
 				rtt := time.Duration(s.rtt.Load())
 				off := 0
@@ -763,6 +776,11 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 			return errProtocol
 		}
 		s.mu.Lock()
+		if s.err != nil {
+			err := s.err
+			s.mu.Unlock()
+			return err
+		}
 		if s.streams[id] != nil {
 			s.mu.Unlock()
 			return errProtocol

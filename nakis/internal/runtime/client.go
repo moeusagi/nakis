@@ -585,6 +585,9 @@ func (k *Kitten) spawn() {
 
 func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 	for {
+		// Capture the change channel before inspecting the pool so a
+		// notification happening after pick/counts cannot be missed.
+		ch := k.pool.waitCh()
 		if c := k.pool.pick(); c != nil {
 			k.mu.Lock()
 			k.hits++
@@ -593,7 +596,6 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 		}
 		total, _ := k.pool.counts()
 		if total >= k.cfg.MaxCarriers {
-			ch := k.pool.waitCh()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -614,9 +616,12 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 			}
 			return nil, err
 		}
+		// Reserve before publishing the carrier so pick() cannot hand it to
+		// another caller without accounting for this lease.
+		c.reserved.Add(1)
 		if !k.pool.add(c) {
+			c.reserved.Add(-1)
 			_ = c.sess.Close()
-			ch := k.pool.waitCh()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -626,7 +631,6 @@ func (k *Kitten) lease(ctx context.Context) (*carrier, error) {
 			}
 			continue
 		}
-		c.reserved.Add(1)
 		return c, nil
 	}
 }
@@ -912,6 +916,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 	go func() {
 		defer close(downDone)
 		br := bufio.NewReaderSize(st, 32<<10)
+		rr := protocol.NewUDPRecordReader(br)
 		buf := make([]byte, 0x10000)
 		for {
 			timeout := time.Duration(idleTimeout.Load())
@@ -919,7 +924,7 @@ func (k *Kitten) handleUDP(ctx context.Context, app net.Conn, ref *sessionRef, r
 				timeout = udpTimeout
 			}
 			_ = st.SetReadDeadline(time.Unix(0, active.Load()).Add(timeout))
-			host, port, data, err := protocol.ReadUDPRecord(br, buf)
+			host, port, data, err := rr.Read(buf)
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, active.Load())) < timeout {
 					continue

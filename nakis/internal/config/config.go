@@ -189,11 +189,14 @@ func normServer(s string) (string, error) {
 }
 
 func normServers(list string) (string, error) {
+	if strings.TrimSpace(list) == "" {
+		return "", errors.New("server is required")
+	}
 	var out []string
 	seen := map[string]bool{}
 	for _, item := range strings.Split(list, ",") {
 		if strings.TrimSpace(item) == "" {
-			continue
+			return "", errors.New("server: empty entry")
 		}
 		s, err := normServer(item)
 		if err != nil {
@@ -203,9 +206,6 @@ func normServers(list string) (string, error) {
 			seen[s] = true
 			out = append(out, s)
 		}
-	}
-	if len(out) == 0 {
-		return "", errors.New("server is required")
 	}
 	return strings.Join(out, ","), nil
 }

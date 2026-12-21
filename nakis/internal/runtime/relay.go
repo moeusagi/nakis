@@ -15,10 +15,11 @@ type aborter interface {
 	Abort() error
 }
 
-func closeWrite(c net.Conn) {
+func closeWrite(c net.Conn) error {
 	if h, ok := c.(halfCloser); ok {
-		_ = h.CloseWrite()
+		return h.CloseWrite()
 	}
+	return nil
 }
 
 func abortConn(c net.Conn) {
@@ -62,7 +63,9 @@ func Relay(local, remote net.Conn) {
 			}
 			return
 		}
-		closeWrite(remote)
+		if err := closeWrite(remote); err != nil {
+			finish(err)
+		}
 	}()
 	if _, err := io.Copy(local, remote); err != nil {
 		if errors.Is(err, net.ErrClosed) {
@@ -70,8 +73,8 @@ func Relay(local, remote net.Conn) {
 		} else {
 			finish(err)
 		}
-	} else {
-		closeWrite(local)
+	} else if err := closeWrite(local); err != nil {
+		finish(err)
 	}
 	<-done
 	finish(nil)

@@ -160,6 +160,9 @@ func ParseLink(s string) (Node, error) {
 		if len(vals) != 1 {
 			return n, fmt.Errorf("duplicate link parameter %q", k)
 		}
+		if vals[0] == "" {
+			return n, fmt.Errorf("link parameter %q must not be empty", k)
+		}
 	}
 	vs, ok := q["v"]
 	if !ok {

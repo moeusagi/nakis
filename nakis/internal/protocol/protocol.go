@@ -292,3 +292,79 @@ func ReadUDPRecord(r io.Reader, buf []byte) (string, uint16, []byte, error) {
 	}
 	return host, port, buf[ln:], nil
 }
+
+// UDPRecordReader reads length-prefixed UoT records while preserving any
+// partially consumed header or body across read timeouts. ReadUDPRecord loses
+// that state when io.ReadFull returns an error after consuming bytes, so a
+// caller that retries after a timeout would desynchronize the stream.
+type UDPRecordReader struct {
+	r    io.Reader
+	hdr  [4]byte
+	hlen int
+	body []byte
+	blen int
+}
+
+func NewUDPRecordReader(r io.Reader) *UDPRecordReader {
+	return &UDPRecordReader{r: r}
+}
+
+// Read returns the next record. The returned payload aliases buf (when it is
+// large enough) and is only valid until the next Read call.
+func (u *UDPRecordReader) Read(buf []byte) (string, uint16, []byte, error) {
+	for u.hlen < len(u.hdr) {
+		n, err := u.r.Read(u.hdr[u.hlen:])
+		if n > 0 {
+			u.hlen += n
+		}
+		if u.hlen == len(u.hdr) {
+			break
+		}
+		if err != nil {
+			return "", 0, nil, err
+		}
+		if n == 0 {
+			return "", 0, nil, io.ErrNoProgress
+		}
+	}
+	if u.body == nil {
+		size := int(binary.BigEndian.Uint32(u.hdr[:]))
+		if size <= 0 || size > MaxUDPRecord {
+			u.hlen = 0
+			return "", 0, nil, errors.New("nakis: bad udp record length")
+		}
+		if cap(buf) >= size {
+			u.body = buf[:size]
+		} else {
+			u.body = make([]byte, size)
+		}
+		u.blen = 0
+	}
+	for u.blen < len(u.body) {
+		n, err := u.r.Read(u.body[u.blen:])
+		if n > 0 {
+			u.blen += n
+		}
+		if u.blen == len(u.body) {
+			break
+		}
+		if err != nil {
+			return "", 0, nil, err
+		}
+		if n == 0 {
+			return "", 0, nil, io.ErrNoProgress
+		}
+	}
+	host, port, ln, err := DecodeAddr(u.body)
+	var payload []byte
+	if err == nil {
+		payload = u.body[ln:]
+	}
+	u.hlen = 0
+	u.body = nil
+	u.blen = 0
+	if err != nil {
+		return "", 0, nil, err
+	}
+	return host, port, payload, nil
+}
