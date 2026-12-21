@@ -526,7 +526,7 @@ func (k *Kitten) tick() {
 	if now != prev {
 		k.logger.Debug("小さなトンネル池の欲しい本数を調整するね", "want", now, "was", prev)
 	}
-	k.pool.sweep(poolMaxAgeDefault, 0)
+	k.pool.sweep(poolMaxAgeDefault, poolWarmIdle)
 	k.retune()
 }
 

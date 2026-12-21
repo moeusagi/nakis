@@ -27,6 +27,7 @@ type pendingHalf struct {
 type nudpState struct {
 	key     nudp.Key
 	uuid    []byte
+	replay  *nudp.ReplayCache
 	mu      sync.Mutex
 	pending map[[16]byte]*pendingHalf
 	active  map[[16]byte]struct{}
@@ -40,6 +41,7 @@ func newNudpState(cfg config.ServerConfig, id []byte) (*nudpState, error) {
 	return &nudpState{
 		key:     key,
 		uuid:    append([]byte(nil), id...),
+		replay:  nudp.NewReplayCache(0),
 		pending: make(map[[16]byte]*pendingHalf),
 		active:  make(map[[16]byte]struct{}),
 	}, nil
@@ -69,6 +71,7 @@ func (l *Lair) handleNudp(ctx context.Context, raw net.Conn, mark *connMark, rel
 		Key:     l.nudp.key,
 		UUID:    l.nudp.uuid,
 		Timeout: serverHandshakeTimeout,
+		Replay:  l.nudp.replay,
 	})
 	if err != nil {
 		l.logger.Debug("NUDP の握爪が合わなかった、クライアントが迷子かも", "remote", raw.RemoteAddr().String(), "err", err)

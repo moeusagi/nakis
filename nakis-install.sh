@@ -19,6 +19,7 @@
 #   decode <LINK> [FILE]  把 nakis:// 链接解析成 client.json（FILE 可保存）
 #   nodes <FILE|URL> [-n N]  查看订阅节点；-n N 输出第 N 个节点的 client.json
 #   rotate-key   重新生成 NUDP 预共享密钥（仅 NUDP 模式；旧链接立刻失效）
+#   timesync     检查并配置系统校时服务（NUDP 依赖服务端时钟；搭建 NUDP 时会自动调用）
 #   start | stop | restart | status
 #   logs [-f]    查看日志，-f 持续跟随
 #   update       拉最新源码并重新编译，保留全部配置
@@ -35,7 +36,7 @@
 #   NAKIS_PORT=8443          监听端口            NAKIS_PUBLIC_PORT=443  对外端口（端口转发时才需要）
 #   NAKIS_BIND=0.0.0.0       监听地址            NAKIS_UUID=<uuid>      不给就随机生成
 #   NAKIS_NODE_NAME=nakis    客户端里显示的节点名
-#   NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP + PSK）
+#   NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP + PSK，搭建时会自动配置校时服务）
 #   NAKIS_NUDP_KEY=<base64>   NUDP 预共享密钥（32 字节标准 base64；不给自动生成）
 #   NAKIS_TLS_MODE=self|own   TCP 加密方式      NAKIS_CERT_SRC=<证书> NAKIS_KEY_SRC=<私钥>
 #   NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
@@ -697,6 +698,95 @@ EOF
   ok "内核参数已应用（拥塞控制：$cc，qdisc：$qdisc）"
 }
 
+# ---------------------------------------------------------------- 校时 ----
+
+timesync_ok() {
+  if command -v timedatectl >/dev/null 2>&1; then
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" = yes ] && return 0
+  fi
+  if command -v chronyc >/dev/null 2>&1; then
+    chronyc -n tracking 2>/dev/null | grep -q '^Leap status[[:space:]]*:[[:space:]]*Normal' && return 0
+  fi
+  if command -v ntpq >/dev/null 2>&1; then
+    ntpq -pn 2>/dev/null | grep -qE '^[[:space:]]*\*' && return 0
+  fi
+  return 1
+}
+
+ensure_timesync() {
+  [ "${TRANSPORT:-}" = nudp ] || return 0
+  [ "$(uname -s)" = Linux ] || return 0
+  say "NUDP 依赖服务端时钟：正在检查并配置校时服务 ..."
+  if timesync_ok; then
+    ok "校时服务已在工作（系统时间已同步）"
+    return 0
+  fi
+
+  local have_systemd=0 svc= unit=
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then have_systemd=1; fi
+  if [ "$UID_NOW" = 0 ]; then SUDO=; else SUDO=${SUDO:-}; fi
+
+  if command -v chronyd >/dev/null 2>&1; then
+    svc=chrony; unit=chrony
+  elif [ "$have_systemd" = 1 ] && command -v systemd-timesyncd >/dev/null 2>&1; then
+    svc=systemd-timesyncd; unit=systemd-timesyncd
+  elif command -v ntpd >/dev/null 2>&1; then
+    svc=ntp; unit=ntp
+  fi
+
+  if [ -z "$svc" ]; then
+    say "未发现校时服务，安装 chrony ..."
+    if pkg_install chrony >/dev/null 2>&1 && command -v chronyd >/dev/null 2>&1; then
+      svc=chrony; unit=chrony
+    elif [ "$have_systemd" = 1 ] && pkg_install systemd-timesyncd >/dev/null 2>&1 && command -v systemd-timesyncd >/dev/null 2>&1; then
+      svc=systemd-timesyncd; unit=systemd-timesyncd
+    fi
+  fi
+
+  if [ -z "$svc" ]; then
+    warn "没有可用的校时服务：NUDP 要求服务端时钟误差在约 2 分钟以内，请手动配置 NTP（chrony 或 systemd-timesyncd）"
+    return 1
+  fi
+
+  if [ "$have_systemd" = 1 ]; then
+    $SUDO systemctl enable "$unit" >/dev/null 2>&1 || true
+    if ! $SUDO systemctl is-active --quiet "$unit" 2>/dev/null; then
+      $SUDO systemctl start "$unit" >/dev/null 2>&1 || true
+    fi
+  else
+    case "$svc" in
+      chrony) pgrep -x chronyd >/dev/null 2>&1 || { command -v service >/dev/null 2>&1 && $SUDO service chrony start >/dev/null 2>&1 || true; } ;;
+      ntp)    pgrep -x ntpd >/dev/null 2>&1 || { command -v service >/dev/null 2>&1 && $SUDO service ntp start >/dev/null 2>&1 || true; } ;;
+    esac
+  fi
+
+  local i
+  for i in 1 2 3 4 5; do
+    timesync_ok && break
+    sleep 1
+  done
+  if timesync_ok; then
+    ok "校时服务已启用并同步（$svc）"
+    return 0
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
+    ok "校时服务已启用（$svc），首次同步可能要等几秒到几十秒"
+    return 0
+  fi
+  warn "校时服务（$svc）没有正常运行；NUDP 依赖准确的系统时间，请手动检查，或稍后运行 nakisctl check"
+  return 1
+}
+
+do_timesync() {
+  if is_installed; then load_settings; fi
+  TRANSPORT=nudp
+  ensure_timesync || true
+  if [ "$(uname -s)" = Linux ]; then
+    command -v timedatectl >/dev/null 2>&1 && timedatectl status 2>/dev/null | sed -n '1,12p' || true
+    command -v chronyc >/dev/null 2>&1 && chronyc -n tracking 2>/dev/null | sed -n '1,8p' || true
+  fi
+}
+
 # ---------------------------------------------------------------- 细节工具 ----
 
 hash_hex() {
@@ -749,6 +839,7 @@ print_next_steps() {
     echo "  5) 自签证书指纹在链接里；换服务器地址后请重新运行 nakisctl link 并更新客户端。"
   elif [ "$TRANSPORT" = nudp ]; then
     echo "  5) 链接包含 NUDP 预共享密钥，请只发给可信的人；密钥在 $CONF/nudp.key（权限 600）。"
+    echo "  6) NUDP 依赖服务端时钟（握手容差约 2 分钟），脚本已配置校时；排障可运行：nakisctl timesync / nakisctl check。"
   fi
   echo
 }
@@ -867,7 +958,7 @@ do_transport() {
     interactive || die "请指定：nakisctl transport tcp|nudp"
     choose TRANSPORT "选择要切换到的传输方式：" \
       "tcp 标准 TCP + TLS（兼容已有客户端，支持 ECH / SNI）" \
-      "nudp UDP over TCP（PSK 双向认证，AES-256-GCM，无需证书；仍是 TCP 端口）"
+      "nudp UDP over TCP（PSK 双向认证，ChaCha20-Poly1305，密钥每 2 分钟轮换，基于时间窗口防重放；自动配置校时，无需证书）"
     target=$TRANSPORT
   fi
   validate transport "$target" || die "传输方式只能是 tcp 或 nudp"
@@ -1016,7 +1107,7 @@ do_detail() {
   if [ "$TRANSPORT" != nudp ]; then
     echo "  send_pack=$SEND_PACK  send_tail=$SEND_TAIL  shape_up=${SHAPE_UP:-[]}"
   else
-    echo "  NUDP：每方向严格递增 seq + AES-256-GCM；接收窗口 / 流复用的 window 等参数同上"
+    echo "  NUDP：每方向严格递增 seq + ChaCha20-Poly1305，密钥每 2 分钟按时间派生轮换；握手按时间窗口（容差 1 个 epoch）防重放，随机填充隐藏包长度；接收窗口 / 流复用的 window 等参数同上"
   fi
   echo "  日志级别：$LOG_LEVEL"
   local cc avail
@@ -1094,6 +1185,13 @@ do_check() {
       case "$mode" in 600|400) ;; *) warn "密钥文件权限是 $mode，建议 chmod 600 $CONF/nudp.key"; notes=$((notes + 1)) ;; esac
     else
       warn "密钥文件不存在：$CONF/nudp.key"
+      notes=$((notes + 1))
+    fi
+    if timesync_ok; then
+      ok "校时：系统时间已同步（NUDP 依赖服务端时钟）"
+    else
+      warn "校时：没有检测到已同步的校时服务；NUDP 要求服务端时钟误差在约 2 分钟以内"
+      echo "  可运行：nakisctl timesync（或手动配置 chrony / systemd-timesyncd）"
       notes=$((notes + 1))
     fi
     echo "  提示：NUDP 是 UDP over TCP；防火墙 / 云安全组只需要放行 TCP ${PUBLIC_PORT:-$PORT}"
@@ -1411,6 +1509,7 @@ main() {
     firewall)  do_firewall ;;
     transport) do_transport "${1:-}" ;;
     rotate-key) do_rotate_key ;;
+    timesync)  do_timesync ;;
     decode)    do_decode "${1:-}" "${2:-}" ;;
     nodes)     do_nodes "$@" ;;
     start)     is_installed || die "还没有安装"; load_settings; svc_start ;;
@@ -1710,6 +1809,9 @@ apply_config() {
   if ! lerr=$(build_links 2>&1); then
     warn "配置文件已写入，但生成链接没通过校验：$lerr"
     warn "请用 nakisctl check 或 nakisctl link 查看详情"
+  fi
+  if [ "$TRANSPORT" = nudp ]; then
+    ensure_timesync || true
   fi
 }
 

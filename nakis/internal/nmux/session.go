@@ -46,6 +46,7 @@ type Options struct {
 	InitialWindow    int
 	MaxWindow        int
 	Packet           bool
+	RetireAfter      time.Duration // zero keeps the default; negative disables idle retirement
 }
 
 type Session struct {
@@ -86,6 +87,7 @@ type Session struct {
 	probeAfter    time.Duration
 	silentPing    time.Duration
 	pongTimeout   time.Duration
+	retireAfter   time.Duration
 	halfClose     time.Duration
 	initialWindow int
 	maxWindow     int
@@ -112,6 +114,10 @@ func ClientAccepting(conn io.ReadWriteCloser) *Session {
 }
 
 func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Session {
+	ra := retireAfter
+	if o.RetireAfter != 0 {
+		ra = o.RetireAfter
+	}
 	s := &Session{
 		conn:          conn,
 		client:        client,
@@ -125,6 +131,7 @@ func newSession(conn io.ReadWriteCloser, client, accept bool, o Options) *Sessio
 		probeAfter:    defaultDur(o.ProbeAfter, probeAfter),
 		silentPing:    defaultDur(o.SilentPing, silentPing),
 		pongTimeout:   defaultDur(o.PongTimeout, pongTimeout),
+		retireAfter:   ra,
 		halfClose:     defaultDur(o.HalfCloseTimeout, 2*time.Minute),
 		initialWindow: defaultInt(o.InitialWindow, initialWindow),
 		maxWindow:     defaultInt(o.MaxWindow, maxWindow),
@@ -242,8 +249,8 @@ func (s *Session) remove(id uint32) {
 }
 
 func (s *Session) retire(now int64) bool {
-	if s.client && !s.retired && (now-s.lastRecv.Load() > int64(retireAfter) ||
-		len(s.streams) == 0 && now-s.empty > int64(retireAfter)) {
+	if s.client && !s.retired && s.retireAfter > 0 && (now-s.lastRecv.Load() > int64(s.retireAfter) ||
+		len(s.streams) == 0 && now-s.empty > int64(s.retireAfter)) {
 		s.retired = true
 	}
 	return s.retired

@@ -4,8 +4,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 )
 
 const (
@@ -34,53 +36,79 @@ func ParseKey(s string) (Key, error) {
 	return k, nil
 }
 
-func deriveAuthKey(key Key, uuid []byte) ([]byte, error) {
-	if key == (Key{}) {
-		return nil, errors.New("nudp: key must not be all zero")
+// epochOf maps a wall-clock time to its key epoch. Epoch boundaries are shared
+// by both peers, so no epoch number ever needs to be sent in a data packet.
+func epochOf(t time.Time) uint64 {
+	sec := t.Unix()
+	if sec <= 0 {
+		return 0
 	}
-	if len(uuid) != UUIDSize {
-		return nil, errors.New("nudp: uuid must be 16 bytes")
-	}
-	mac := hmac.New(sha256.New, key[:])
-	mac.Write([]byte(labelAuth))
-	mac.Write(uuid)
-	return mac.Sum(nil), nil
+	return uint64(sec) / EpochSeconds
 }
 
-type sessionKeys struct {
-	c2sKey   [32]byte
-	s2cKey   [32]byte
-	c2sNonce [12]byte
-	s2cNonce [12]byte
-}
-
-func deriveSessionKeys(authKey, transcript []byte) sessionKeys {
-	seedMAC := hmac.New(sha256.New, authKey)
-	seedMAC.Write([]byte(labelKeys))
-	seedMAC.Write(transcript)
-	seed := seedMAC.Sum(nil)
-	expand := func(label string) [32]byte {
-		mac := hmac.New(sha256.New, seed)
-		mac.Write([]byte(label))
-		var out [32]byte
-		copy(out[:], mac.Sum(nil))
-		return out
+// epochWithin reports whether epoch is within epochWindow buckets of now.
+func epochWithin(epoch, now uint64) bool {
+	if epoch > now {
+		return epoch-now <= epochWindow
 	}
-	var k sessionKeys
-	k.c2sKey = expand(labelC2SKey)
-	n := expand(labelC2SNonce)
-	copy(k.c2sNonce[:], n[:12])
-	k.s2cKey = expand(labelS2CKey)
-	n = expand(labelS2CNonce)
-	copy(k.s2cNonce[:], n[:12])
-	return k
+	return now-epoch <= epochWindow
 }
 
-func hmacProof(authKey []byte, label string, transcript []byte) [32]byte {
-	mac := hmac.New(sha256.New, authKey)
-	mac.Write([]byte(label))
-	mac.Write(transcript)
+func epochBytes(epoch uint64) [epochSize]byte {
+	var b [epochSize]byte
+	binary.BigEndian.PutUint64(b[:], epoch)
+	return b
+}
+
+func hmacSum(key []byte, parts ...[]byte) [32]byte {
+	mac := hmac.New(sha256.New, key)
+	for _, p := range parts {
+		mac.Write(p)
+	}
 	var out [32]byte
 	copy(out[:], mac.Sum(nil))
 	return out
+}
+
+func deriveAuthKey(key Key, uuid []byte) ([32]byte, error) {
+	var zero [32]byte
+	if key == (Key{}) {
+		return zero, errors.New("nudp: key must not be all zero")
+	}
+	if len(uuid) != UUIDSize {
+		return zero, errors.New("nudp: uuid must be 16 bytes")
+	}
+	return hmacSum(key[:], []byte(labelAuth), uuid), nil
+}
+
+// epochKey derives the long-term key for one epoch from the PSK-bound auth key.
+// It looks random without the PSK and changes every EpochSeconds.
+func epochKey(authKey [32]byte, epoch uint64) [32]byte {
+	eb := epochBytes(epoch)
+	return hmacSum(authKey[:], []byte(labelEpoch), eb[:])
+}
+
+// deriveHandshakeKey binds the session secret to the handshake transcript.
+func deriveHandshakeKey(ek [32]byte, transcript []byte) [32]byte {
+	return hmacSum(ek[:], []byte(labelKeys), transcript)
+}
+
+// deriveDataMaterial returns the AEAD key and nonce base for one direction and
+// one epoch. Later epochs yield unrelated material, so keys rotate with wall
+// time even when the connection stays idle.
+func deriveDataMaterial(k0 [32]byte, clientToServer bool, epoch uint64) ([32]byte, [12]byte) {
+	keyLabel, nonceLabel := labelS2CKey, labelS2CNonce
+	if clientToServer {
+		keyLabel, nonceLabel = labelC2SKey, labelC2SNonce
+	}
+	eb := epochBytes(epoch)
+	key := hmacSum(k0[:], []byte(keyLabel), eb[:])
+	nonceSum := hmacSum(k0[:], []byte(nonceLabel), eb[:])
+	var base [12]byte
+	copy(base[:], nonceSum[:12])
+	return key, base
+}
+
+func hmacProof(authKey [32]byte, label string, transcript []byte) [32]byte {
+	return hmacSum(authKey[:], []byte(label), transcript)
 }

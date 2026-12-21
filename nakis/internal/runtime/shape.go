@@ -18,19 +18,24 @@ const (
 	poolLoDefault           = 2
 	poolHiDefault           = 32
 	poolMaxAgeDefault       = 45 * time.Second
-	maxStreamsDefault       = 128
-	keepaliveDefault        = 15 * time.Second
-	halfCloseDefault        = 120 * time.Second
-	serverDialTimeout       = 5 * time.Second
-	shutdownTimeoutDefault  = 20 * time.Second
-	shutdownGrace           = 200 * time.Millisecond
-	maxConnsDefault         = 4096
-	serverMaxStreams        = 1024
-	udpIdleDefault          = 300 * time.Second
-	handshakeSlotLimit      = 128
-	serverHandshakeTimeout  = 10 * time.Second
-	writeTimeoutDefault     = 30 * time.Second
-	acquireTimeoutDefault   = 10 * time.Second
+	// poolWarmIdle is how many idle carriers older than poolMaxAgeDefault stay
+	// connected instead of being swept. Keeping one spare already authenticated
+	// means the next request starts without a new handshake; NUDP relies on this
+	// for replay-safe 0-RTT (no early data is ever sent before authentication).
+	poolWarmIdle           = 1
+	maxStreamsDefault      = 128
+	keepaliveDefault       = 15 * time.Second
+	halfCloseDefault       = 120 * time.Second
+	serverDialTimeout      = 5 * time.Second
+	shutdownTimeoutDefault = 20 * time.Second
+	shutdownGrace          = 200 * time.Millisecond
+	maxConnsDefault        = 4096
+	serverMaxStreams       = 1024
+	udpIdleDefault         = 300 * time.Second
+	handshakeSlotLimit     = 128
+	serverHandshakeTimeout = 10 * time.Second
+	writeTimeoutDefault    = 30 * time.Second
+	acquireTimeoutDefault  = 10 * time.Second
 )
 
 func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Machine) nmux.Options {
@@ -126,6 +131,9 @@ func packetMuxOptions(up bool, maxStreams, window, maxWindow int, tuner *autotun
 	}
 	o := buildMuxOptions(up, maxStreams, window, maxWindow, sendPack, 512, nil, tuner)
 	o.Packet = true
+	// NUDP keeps one authenticated carrier warm in the pool, so it must not
+	// be retired just for sitting idle; keepalive still detects dead links.
+	o.RetireAfter = -1
 	return o
 }
 

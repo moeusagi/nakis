@@ -5,35 +5,56 @@ import (
 )
 
 const (
-	magic = "NAKISNUD"
-
 	// Version is the NUDP wire version.
-	Version = 1
+	Version = 2
 
+	magicSize   = 8
+	epochSize   = 8
+	seqSize     = 8
 	sessionSize = 16
 	nonceSize   = 32
 	proofSize   = 32
 	tagSize     = 16
 
-	helloSize   = len(magic) + 1 + 1 + 1 + sessionSize + nonceSize + proofSize
-	serverSize  = 1 + 1 + nonceSize + proofSize
-	confirmSize = proofSize
+	// EpochSeconds is how long one key epoch lasts. Data keys are derived from
+	// the handshake secret and the epoch number, so a long-lived connection
+	// rotates both directions every two minutes without extra messages.
+	EpochSeconds = 120
 
-	minFrameLen = 8 + tagSize + 1
+	// epochWindow is how many epochs a peer's clock may differ from ours before
+	// a handshake or data frame is rejected. Epochs are two minutes long, so
+	// the tolerance covers a few minutes of NTP drift in either direction.
+	epochWindow = 1
+
+	// Handshake field sizes. Every handshake message ends with a random-length
+	// padding block, so no fixed-size plaintext pattern is exposed on the wire.
+	helloHeadSize = magicSize + 1 + epochSize + 1 // magic, version, epoch, role
+	helloBodySize = sessionSize + nonceSize + proofSize
+	replyHeadSize = 1 + 1 + nonceSize + proofSize // version, status, snonce, proof
+	confirmSize   = proofSize
+
+	maxHandshakePad = 255
+	maxDataPad      = 63
+
+	frameHeaderSize = epochSize + seqSize // epoch, sequence
+	aadSize         = 1 + epochSize + seqSize
+
+	minFrameLen = frameHeaderSize + 1 + 1 + tagSize // header, pad length, >=1 payload byte
 	maxPlain    = 32 << 10
-	maxFrameLen = 8 + maxPlain + tagSize
+	maxFrameLen = frameHeaderSize + 1 + maxPlain + maxDataPad + tagSize
 )
 
 const (
-	labelAuth     = "nakis/nudp/v1 auth"
-	labelKeys     = "nakis/nudp/v1 keys"
-	labelHello    = "nakis/nudp/v1 hello"
-	labelReply    = "nakis/nudp/v1 reply"
-	labelConfirm  = "nakis/nudp/v1 confirm"
-	labelC2SKey   = "nakis/nudp/v1 c2s key"
-	labelS2CKey   = "nakis/nudp/v1 s2c key"
-	labelC2SNonce = "nakis/nudp/v1 c2s nonce"
-	labelS2CNonce = "nakis/nudp/v1 s2c nonce"
+	labelAuth     = "nakis/nudp/v2 auth"
+	labelEpoch    = "nakis/nudp/v2 epoch"
+	labelKeys     = "nakis/nudp/v2 keys"
+	labelHello    = "nakis/nudp/v2 hello"
+	labelReply    = "nakis/nudp/v2 reply"
+	labelConfirm  = "nakis/nudp/v2 confirm"
+	labelC2SKey   = "nakis/nudp/v2 c2s key"
+	labelC2SNonce = "nakis/nudp/v2 c2s nonce"
+	labelS2CKey   = "nakis/nudp/v2 s2c key"
+	labelS2CNonce = "nakis/nudp/v2 s2c nonce"
 )
 
 // Role selects the shape of a NUDP connection. Full carries both directions
@@ -66,4 +87,8 @@ var (
 	ErrSequence = errors.New("nudp: sequence violation")
 	ErrProtocol = errors.New("nudp: protocol error")
 	ErrTooLarge = errors.New("nudp: packet too large")
+	// ErrClock means the peer's epoch is outside the accepted time window.
+	ErrClock = errors.New("nudp: epoch outside time window")
+	// ErrReplay means the session ID was already accepted recently.
+	ErrReplay = errors.New("nudp: replayed session")
 )

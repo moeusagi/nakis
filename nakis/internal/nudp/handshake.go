@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -12,13 +13,23 @@ import (
 )
 
 // DefaultHandshakeTimeout bounds only the handshake. Replay protection is
-// based on fresh nonces and per-connection keys, never on wall-clock time.
+// time-based: a handshake is accepted only while its epoch is within
+// epochWindow of the receiver's clock, and the server keeps a small per-boot
+// cache so an identical hello cannot be accepted twice inside that window.
 const DefaultHandshakeTimeout = 10 * time.Second
+
+// timeNow is the clock used for epoch selection and time-window checks. Tests
+// replace it to exercise epoch rollover and stale peers.
+var timeNow = time.Now
 
 type ServerConfig struct {
 	Key     Key
 	UUID    []byte
 	Timeout time.Duration
+	// Replay rejects a session/role pair that was already accepted inside the
+	// cache TTL. Pass nil to disable the in-memory duplicate guard (the epoch
+	// window still applies).
+	Replay *ReplayCache
 }
 
 type DialConfig struct {
@@ -33,7 +44,7 @@ type DialConfig struct {
 type Handshake struct {
 	role    Role
 	session [sessionSize]byte
-	keys    sessionKeys
+	k0      [32]byte
 	raw     net.Conn
 	client  bool
 	used    bool
@@ -42,16 +53,19 @@ type Handshake struct {
 func (h *Handshake) Role() Role          { return h.role }
 func (h *Handshake) SessionID() [16]byte { return h.session }
 
-func makeAuthKey(key Key, uuid []byte) ([]byte, error) {
+func makeAuthKey(key Key, uuid []byte) ([32]byte, error) {
 	if len(uuid) != UUIDSize {
-		return nil, errors.New("nudp: uuid must be 16 bytes")
+		return [32]byte{}, errors.New("nudp: uuid must be 16 bytes")
 	}
 	return deriveAuthKey(key, uuid)
 }
 
-func makeTranscript(role Role, session [sessionSize]byte, cnonce, snonce [nonceSize]byte) []byte {
-	t := make([]byte, 0, 1+1+1+sessionSize+nonceSize+nonceSize)
-	t = append(t, Version, byte(role), 0)
+func makeTranscript(magic [magicSize]byte, epoch uint64, role Role, session [sessionSize]byte, cnonce, snonce [nonceSize]byte) []byte {
+	eb := epochBytes(epoch)
+	t := make([]byte, 0, magicSize+1+1+epochSize+sessionSize+nonceSize+nonceSize)
+	t = append(t, magic[:]...)
+	t = append(t, Version, byte(role))
+	t = append(t, eb[:]...)
 	t = append(t, session[:]...)
 	t = append(t, cnonce[:]...)
 	t = append(t, snonce[:]...)
@@ -110,8 +124,8 @@ func writeExact(raw net.Conn, src []byte) error {
 	return nil
 }
 
-// Accept authenticates a server-side NUDP handshake and proves freshness to
-// the client before any application packet is accepted.
+// Accept authenticates a server-side NUDP handshake. A stale or future epoch
+// and a replayed session are both refused before any reply is written.
 func Accept(ctx context.Context, raw net.Conn, cfg ServerConfig) (*Handshake, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -123,52 +137,72 @@ func Accept(ctx context.Context, raw net.Conn, cfg ServerConfig) (*Handshake, er
 	stop := handshakeDeadline(ctx, raw, cfg.Timeout)
 	defer stop()
 
-	var hello [helloSize]byte
-	if err := readExact(raw, hello[:]); err != nil {
+	var head [helloHeadSize]byte
+	if err := readExact(raw, head[:]); err != nil {
 		return nil, err
 	}
-	if string(hello[:len(magic)]) != magic {
+	var magic [magicSize]byte
+	copy(magic[:], head[:magicSize])
+	if head[magicSize] != Version {
+		return nil, fmt.Errorf("%w: version %d", ErrProtocol, head[magicSize])
+	}
+	epoch := binary.BigEndian.Uint64(head[magicSize+1 : magicSize+1+epochSize])
+	role := Role(head[magicSize+1+epochSize])
+	if !role.valid() {
 		return nil, ErrProtocol
 	}
-	if hello[len(magic)] != Version {
-		return nil, fmt.Errorf("%w: version %d", ErrProtocol, hello[len(magic)])
+	nowEpoch := epochOf(timeNow())
+	if !epochWithin(epoch, nowEpoch) {
+		return nil, fmt.Errorf("%w: epoch %d now %d", ErrClock, epoch, nowEpoch)
 	}
-	role := Role(hello[len(magic)+1])
-	if !role.valid() || hello[len(magic)+2] != 0 {
-		return nil, ErrProtocol
+	ek := epochKey(authKey, epoch)
+
+	var body [helloBodySize]byte
+	if err := readExact(raw, body[:]); err != nil {
+		return nil, err
 	}
-	off := len(magic) + 3
+	off := 0
 	var session [sessionSize]byte
-	copy(session[:], hello[off:off+sessionSize])
+	copy(session[:], body[off:off+sessionSize])
 	off += sessionSize
 	var cnonce [nonceSize]byte
-	copy(cnonce[:], hello[off:off+nonceSize])
+	copy(cnonce[:], body[off:off+nonceSize])
 	off += nonceSize
-	proof := hello[off : off+proofSize]
+	proof := body[off : off+proofSize]
+	if err := readPad(raw, maxHandshakePad); err != nil {
+		return nil, err
+	}
 
 	empty := [nonceSize]byte{}
-	clientTranscript := makeTranscript(role, session, cnonce, empty)
+	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty)
 	wantHello := hmacProof(authKey, labelHello, clientTranscript)
 	if subtle.ConstantTimeCompare(proof, wantHello[:]) != 1 {
 		return nil, ErrAuth
+	}
+	if cfg.Replay != nil && !cfg.Replay.Check(session, role, timeNow()) {
+		return nil, ErrReplay
 	}
 
 	var snonce [nonceSize]byte
 	if err := randomBytes(snonce[:]); err != nil {
 		return nil, err
 	}
-	transcript := makeTranscript(role, session, cnonce, snonce)
-	reply := make([]byte, 0, serverSize)
+	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce)
+	reply := make([]byte, 0, replyHeadSize+1+maxHandshakePad)
 	reply = append(reply, Version, 0)
 	reply = append(reply, snonce[:]...)
 	serverProof := hmacProof(authKey, labelReply, transcript)
 	reply = append(reply, serverProof[:]...)
+	reply = appendPad(reply, maxHandshakePad)
 	if err := writeExact(raw, reply); err != nil {
 		return nil, err
 	}
 
 	var confirm [confirmSize]byte
 	if err := readExact(raw, confirm[:]); err != nil {
+		return nil, err
+	}
+	if err := readPad(raw, maxHandshakePad); err != nil {
 		return nil, err
 	}
 	wantConfirm := hmacProof(authKey, labelConfirm, transcript)
@@ -179,7 +213,7 @@ func Accept(ctx context.Context, raw net.Conn, cfg ServerConfig) (*Handshake, er
 	return &Handshake{
 		role:    role,
 		session: session,
-		keys:    deriveSessionKeys(authKey, transcript),
+		k0:      deriveHandshakeKey(ek, transcript),
 		raw:     raw,
 	}, nil
 }
@@ -195,24 +229,34 @@ func clientHandshake(ctx context.Context, raw net.Conn, cfg DialConfig, role Rol
 	stop := handshakeDeadline(ctx, raw, cfg.Timeout)
 	defer stop()
 
+	epoch := epochOf(timeNow())
+	ek := epochKey(authKey, epoch)
+	var magic [magicSize]byte
+	if err := randomBytes(magic[:]); err != nil {
+		return nil, err
+	}
 	var cnonce [nonceSize]byte
 	if err := randomBytes(cnonce[:]); err != nil {
 		return nil, err
 	}
 	empty := [nonceSize]byte{}
-	clientTranscript := makeTranscript(role, session, cnonce, empty)
+	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty)
 	helloProof := hmacProof(authKey, labelHello, clientTranscript)
-	hello := make([]byte, 0, helloSize)
-	hello = append(hello, magic...)
-	hello = append(hello, Version, byte(role), 0)
+	eb := epochBytes(epoch)
+	hello := make([]byte, 0, helloHeadSize+helloBodySize+1+maxHandshakePad)
+	hello = append(hello, magic[:]...)
+	hello = append(hello, Version)
+	hello = append(hello, eb[:]...)
+	hello = append(hello, byte(role))
 	hello = append(hello, session[:]...)
 	hello = append(hello, cnonce[:]...)
 	hello = append(hello, helloProof[:]...)
+	hello = appendPad(hello, maxHandshakePad)
 	if err := writeExact(raw, hello); err != nil {
 		return nil, err
 	}
 
-	var reply [serverSize]byte
+	var reply [replyHeadSize]byte
 	if err := readExact(raw, reply[:]); err != nil {
 		return nil, err
 	}
@@ -225,19 +269,26 @@ func clientHandshake(ctx context.Context, raw net.Conn, cfg DialConfig, role Rol
 	var snonce [nonceSize]byte
 	copy(snonce[:], reply[2:2+nonceSize])
 	serverProof := reply[2+nonceSize:]
-	transcript := makeTranscript(role, session, cnonce, snonce)
+	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce)
 	wantReply := hmacProof(authKey, labelReply, transcript)
 	if subtle.ConstantTimeCompare(serverProof, wantReply[:]) != 1 {
 		return nil, ErrAuth
 	}
+	if err := readPad(raw, maxHandshakePad); err != nil {
+		return nil, err
+	}
+
 	confirm := hmacProof(authKey, labelConfirm, transcript)
-	if err := writeExact(raw, confirm[:]); err != nil {
+	msg := make([]byte, 0, confirmSize+1+maxHandshakePad)
+	msg = append(msg, confirm[:]...)
+	msg = appendPad(msg, maxHandshakePad)
+	if err := writeExact(raw, msg); err != nil {
 		return nil, err
 	}
 	return &Handshake{
 		role:    role,
 		session: session,
-		keys:    deriveSessionKeys(authKey, transcript),
+		k0:      deriveHandshakeKey(ek, transcript),
 		raw:     raw,
 		client:  true,
 	}, nil
@@ -386,7 +437,7 @@ func PairClient(up, down *Handshake) (net.Conn, error) {
 		return nil, errors.New("nudp: handshake already used")
 	}
 	up.used, down.used = true, true
-	return newPairedConn(up.raw, up.keys.c2sKey, up.keys.c2sNonce, down.raw, down.keys.s2cKey, down.keys.s2cNonce)
+	return newPairedConn(up.raw, up.k0, true, down.raw, down.k0, false)
 }
 
 // PairServer joins the server's uplink and downlink handshakes.
@@ -398,5 +449,5 @@ func PairServer(up, down *Handshake) (net.Conn, error) {
 		return nil, errors.New("nudp: handshake already used")
 	}
 	up.used, down.used = true, true
-	return newPairedConn(down.raw, down.keys.s2cKey, down.keys.s2cNonce, up.raw, up.keys.c2sKey, up.keys.c2sNonce)
+	return newPairedConn(down.raw, down.k0, false, up.raw, up.k0, true)
 }
