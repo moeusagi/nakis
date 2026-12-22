@@ -630,7 +630,7 @@ func (k *Kitten) openWisp(ctx context.Context, kind byte, addr []byte) (*nmux.Wi
 func (k *Kitten) take(app net.Conn) (*leash, bool) {
 	k.smu.Lock()
 	defer k.smu.Unlock()
-	if k.closing {
+	if k.closing || len(k.active) >= maxConnsDefault {
 		return nil, false
 	}
 	ref := &leash{app: app}
@@ -1071,15 +1071,15 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 		return nil, err
 	}
 	_ = tc.SetReadDeadline(time.Now().Add(s.handshake))
-	var ack [1]byte
-	if _, err := io.ReadFull(tc, ack[:]); err != nil {
+	ack := make([]byte, protocol.AuthSize)
+	if _, err := io.ReadFull(tc, ack); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}
 	_ = tc.SetReadDeadline(time.Time{})
-	if ack[0] != protocol.Cozy {
+	if !protocol.GoodAck(s.key, bind, ack) {
 		_ = tc.Close()
-		return nil, fmt.Errorf("auth refused: code=0x%x", ack[0])
+		return nil, errors.New("auth refused")
 	}
 	sess := nmux.ClientWith(tc, s.mux)
 	return &carrier{sess: sess, opened: time.Now()}, nil
@@ -1281,7 +1281,8 @@ func (k *Kitten) retune() {
 func (k *Kitten) babysit(c *carrier) {
 	tk := time.NewTicker(5 * time.Second)
 	defer tk.Stop()
-	ticks := 0
+	ticks, next := 0, 1+rand.Intn(3)
+	rest := 48*time.Second + time.Duration(rand.Intn(5))*5*time.Second
 	for {
 		select {
 		case <-k.ctx.Done():
@@ -1295,11 +1296,12 @@ func (k *Kitten) babysit(c *carrier) {
 				return
 			}
 			ticks++
-			if ticks%3 == 0 {
+			if ticks >= next {
 				c.sess.PingNow()
+				next = ticks + 2 + rand.Intn(3)
 			}
 			info := c.sess.Glance()
-			if info.Streams == 0 && c.reserved.Load() == 0 && info.Idle > 55*time.Second {
+			if info.Streams == 0 && c.reserved.Load() == 0 && info.Idle > rest {
 				k.pool.drop(c)
 				return
 			}

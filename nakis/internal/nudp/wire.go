@@ -27,6 +27,7 @@ const (
 
 	frameHeaderSize = epochSize + seqSize
 	aadSize         = 1 + epochSize + seqSize
+	aadTag          = 0x01
 
 	minFrameLen = frameHeaderSize + 1 + 1 + tagSize
 	maxPlain    = 32 << 10
@@ -44,6 +45,8 @@ const (
 	labelC2SNonce = "nakis/nudp c2s nonce"
 	labelS2CKey   = "nakis/nudp s2c key"
 	labelS2CNonce = "nakis/nudp s2c nonce"
+	labelHdrEpoch = "nakis/nudp hdr epoch"
+	labelHdrSeq   = "nakis/nudp hdr seq"
 )
 
 type Role uint8

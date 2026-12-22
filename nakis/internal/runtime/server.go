@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/n-yarvex/nakis/internal/autotune"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -232,6 +233,15 @@ func (l *Lair) welcome(ctx context.Context, raw net.Conn) (*tls.Conn, *bufio.Rea
 	return tc, bufio.NewReaderSize(tc, 16<<10), bind, true
 }
 
+var strangerHTTP = []byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+func shoo(conn net.Conn) {
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	_, _ = conn.Write(strangerHTTP)
+	_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	_, _ = io.Copy(io.Discard, io.LimitReader(conn, 8<<10))
+}
+
 func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	defer raw.Close()
 	defer func() {
@@ -271,14 +281,17 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	}
 	if !protocol.GoodHello(l.key, bind, peek) {
 		l.logger.Debug("合言葉が違う子がいたから、そっと戸を閉めたよ", "remote", raw.RemoteAddr().String())
+		shoo(tc)
 		_ = tc.Close()
 		return
 	}
 	_, _ = br.Discard(protocol.AuthSize)
 	_ = tc.SetReadDeadline(time.Time{})
-	if _, err := tc.Write([]byte{protocol.Cozy}); err != nil {
+	_ = tc.SetWriteDeadline(time.Now().Add(serverHandshakeTimeout))
+	if _, err := tc.Write(protocol.Ack(l.key, bind)); err != nil {
 		return
 	}
+	_ = tc.SetWriteDeadline(time.Time{})
 	release()
 	_ = tc.SetReadDeadline(time.Time{})
 	ac := &authConn{Conn: tc, r: br}

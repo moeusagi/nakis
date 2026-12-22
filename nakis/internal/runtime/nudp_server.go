@@ -64,6 +64,9 @@ func (l *Lair) handleNudp(ctx context.Context, raw net.Conn, mark *connMark, rel
 	})
 	if err != nil {
 		l.logger.Debug("NUDP の握爪が合わなかった、クライアントが迷子かも", "remote", raw.RemoteAddr().String(), "err", err)
+		if !isTimeout(err) {
+			shoo(raw)
+		}
 		return
 	}
 	release()

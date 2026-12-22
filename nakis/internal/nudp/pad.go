@@ -29,30 +29,31 @@ func fillRandom(dst []byte) {
 	}
 }
 
-func appendPad(dst []byte, maxPad int) []byte {
+func padBytes(maxPad int) []byte {
 	n := randomPadLen(maxPad)
-	dst = append(dst, byte(n))
-	if n == 0 {
-		return dst
-	}
-	start := len(dst)
-	dst = append(dst, make([]byte, n)...)
-	fillRandom(dst[start:])
-	return dst
-}
-
-func readPad(raw net.Conn, maxPad int) error {
-	var b [1]byte
-	if err := readExact(raw, b[:]); err != nil {
-		return err
-	}
-	n := int(b[0])
-	if n > maxPad {
-		return fmt.Errorf("%w: padding %d", ErrProtocol, n)
-	}
 	if n == 0 {
 		return nil
 	}
-	buf := make([]byte, n)
-	return readExact(raw, buf)
+	b := make([]byte, n)
+	fillRandom(b)
+	return b
+}
+
+func readPad(raw net.Conn, maxPad int) ([]byte, error) {
+	var b [1]byte
+	if err := readExact(raw, b[:]); err != nil {
+		return nil, err
+	}
+	n := int(b[0])
+	if n > maxPad {
+		return nil, fmt.Errorf("%w: padding %d", ErrProtocol, n)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	pad := make([]byte, n)
+	if err := readExact(raw, pad); err != nil {
+		return nil, err
+	}
+	return pad, nil
 }

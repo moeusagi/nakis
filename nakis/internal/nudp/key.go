@@ -74,3 +74,33 @@ func deriveDataMaterial(k0 [32]byte, clientToServer bool, epoch uint64) ([32]byt
 func hmacProof(authKey [32]byte, label string, transcript []byte) [32]byte {
 	return hmacSum(authKey[:], []byte(label), transcript)
 }
+
+func dirByte(clientToServer bool) [1]byte {
+	if clientToServer {
+		return [1]byte{1}
+	}
+	return [1]byte{0}
+}
+
+func epochMask(k0 [32]byte, clientToServer bool) [epochSize]byte {
+	d := dirByte(clientToServer)
+	sum := hmacSum(k0[:], []byte(labelHdrEpoch), d[:])
+	var out [epochSize]byte
+	copy(out[:], sum[:epochSize])
+	return out
+}
+
+func seqMask(k0 [32]byte, clientToServer bool, epoch uint64) [seqSize]byte {
+	d := dirByte(clientToServer)
+	eb := epochBytes(epoch)
+	sum := hmacSum(k0[:], []byte(labelHdrSeq), d[:], eb[:])
+	var out [seqSize]byte
+	copy(out[:], sum[:seqSize])
+	return out
+}
+
+func xorInto(dst, mask []byte) {
+	for i := 0; i < len(dst) && i < len(mask); i++ {
+		dst[i] ^= mask[i]
+	}
+}

@@ -928,9 +928,7 @@ func (s *Den) sendPing(now int64) uint64 {
 	if s.pings == nil {
 		s.pings = make(map[uint64]int64)
 	}
-	s.pingMu.Unlock()
 	seq := s.pingSeq.Add(1)
-	s.pingMu.Lock()
 	s.pings[seq] = now
 	for k, at := range s.pings {
 		if now-at > int64(2*time.Minute) {

@@ -42,16 +42,27 @@ type Handshake struct {
 func (h *Handshake) Role() Role          { return h.role }
 func (h *Handshake) SessionID() [16]byte { return h.session }
 
-func makeTranscript(magic [magicSize]byte, epoch uint64, role Role, session [sessionSize]byte, cnonce, snonce [nonceSize]byte) []byte {
+func sealPads(dst []byte, pads ...[]byte) []byte {
+	for _, p := range pads {
+		if len(p) > 0xff {
+			p = p[:0xff]
+		}
+		dst = append(dst, byte(len(p)))
+		dst = append(dst, p...)
+	}
+	return dst
+}
+
+func makeTranscript(magic [magicSize]byte, epoch uint64, role Role, session [sessionSize]byte, cnonce, snonce [nonceSize]byte, pads ...[]byte) []byte {
 	eb := epochBytes(epoch)
-	t := make([]byte, 0, magicSize+1+epochSize+sessionSize+nonceSize+nonceSize)
+	t := make([]byte, 0, magicSize+1+epochSize+sessionSize+nonceSize+nonceSize+64)
 	t = append(t, magic[:]...)
 	t = append(t, byte(role))
 	t = append(t, eb[:]...)
 	t = append(t, session[:]...)
 	t = append(t, cnonce[:]...)
 	t = append(t, snonce[:]...)
-	return t
+	return sealPads(t, pads...)
 }
 
 func randomBytes(dst []byte) error {
@@ -146,12 +157,13 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 	copy(cnonce[:], body[off:off+nonceSize])
 	off += nonceSize
 	proof := body[off : off+proofSize]
-	if err := readPad(raw, maxHandshakePad); err != nil {
+	helloPad, err := readPad(raw, maxHandshakePad)
+	if err != nil {
 		return nil, err
 	}
 
 	empty := [nonceSize]byte{}
-	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty)
+	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty, helloPad)
 	wantHello := hmacProof(authKey, labelHello, clientTranscript)
 	if subtle.ConstantTimeCompare(proof, wantHello[:]) != 1 {
 		return nil, ErrAuth
@@ -164,13 +176,15 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 	if err := randomBytes(snonce[:]); err != nil {
 		return nil, err
 	}
-	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce)
-	reply := make([]byte, 0, replyHeadSize+1+maxHandshakePad)
+	replyPad := padBytes(maxHandshakePad)
+	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad)
+	reply := make([]byte, 0, replyHeadSize+1+len(replyPad))
 	reply = append(reply, 0)
 	reply = append(reply, snonce[:]...)
 	serverProof := hmacProof(authKey, labelReply, transcript)
 	reply = append(reply, serverProof[:]...)
-	reply = appendPad(reply, maxHandshakePad)
+	reply = append(reply, byte(len(replyPad)))
+	reply = append(reply, replyPad...)
 	if err := writeExact(raw, reply); err != nil {
 		return nil, err
 	}
@@ -179,10 +193,12 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 	if err := readExact(raw, confirm[:]); err != nil {
 		return nil, err
 	}
-	if err := readPad(raw, maxHandshakePad); err != nil {
+	confirmPad, err := readPad(raw, maxHandshakePad)
+	if err != nil {
 		return nil, err
 	}
-	wantConfirm := hmacProof(authKey, labelConfirm, transcript)
+	sealed := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad, confirmPad)
+	wantConfirm := hmacProof(authKey, labelConfirm, sealed)
 	if subtle.ConstantTimeCompare(confirm[:], wantConfirm[:]) != 1 {
 		return nil, ErrAuth
 	}
@@ -190,7 +206,7 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 	return &Handshake{
 		role:    role,
 		session: session,
-		k0:      deriveHandshakeKey(ek, transcript),
+		k0:      deriveHandshakeKey(ek, sealed),
 		raw:     raw,
 	}, nil
 }
@@ -217,17 +233,19 @@ func clientHandshake(ctx context.Context, raw net.Conn, cfg Call, role Role, ses
 		return nil, err
 	}
 	empty := [nonceSize]byte{}
-	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty)
+	helloPad := padBytes(maxHandshakePad)
+	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty, helloPad)
 	helloProof := hmacProof(authKey, labelHello, clientTranscript)
 	eb := epochBytes(epoch)
-	hello := make([]byte, 0, helloHeadSize+helloBodySize+1+maxHandshakePad)
+	hello := make([]byte, 0, helloHeadSize+helloBodySize+1+len(helloPad))
 	hello = append(hello, magic[:]...)
 	hello = append(hello, eb[:]...)
 	hello = append(hello, byte(role))
 	hello = append(hello, session[:]...)
 	hello = append(hello, cnonce[:]...)
 	hello = append(hello, helloProof[:]...)
-	hello = appendPad(hello, maxHandshakePad)
+	hello = append(hello, byte(len(helloPad)))
+	hello = append(hello, helloPad...)
 	if err := writeExact(raw, hello); err != nil {
 		return nil, err
 	}
@@ -242,26 +260,30 @@ func clientHandshake(ctx context.Context, raw net.Conn, cfg Call, role Role, ses
 	var snonce [nonceSize]byte
 	copy(snonce[:], reply[1:1+nonceSize])
 	serverProof := reply[1+nonceSize:]
-	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce)
+	replyPad, err := readPad(raw, maxHandshakePad)
+	if err != nil {
+		return nil, err
+	}
+	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad)
 	wantReply := hmacProof(authKey, labelReply, transcript)
 	if subtle.ConstantTimeCompare(serverProof, wantReply[:]) != 1 {
 		return nil, ErrAuth
 	}
-	if err := readPad(raw, maxHandshakePad); err != nil {
-		return nil, err
-	}
 
-	confirm := hmacProof(authKey, labelConfirm, transcript)
-	msg := make([]byte, 0, confirmSize+1+maxHandshakePad)
+	confirmPad := padBytes(maxHandshakePad)
+	sealed := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad, confirmPad)
+	confirm := hmacProof(authKey, labelConfirm, sealed)
+	msg := make([]byte, 0, confirmSize+1+len(confirmPad))
 	msg = append(msg, confirm[:]...)
-	msg = appendPad(msg, maxHandshakePad)
+	msg = append(msg, byte(len(confirmPad)))
+	msg = append(msg, confirmPad...)
 	if err := writeExact(raw, msg); err != nil {
 		return nil, err
 	}
 	return &Handshake{
 		role:    role,
 		session: session,
-		k0:      deriveHandshakeKey(ek, transcript),
+		k0:      deriveHandshakeKey(ek, sealed),
 		raw:     raw,
 		client:  true,
 	}, nil

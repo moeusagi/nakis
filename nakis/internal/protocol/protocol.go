@@ -213,3 +213,12 @@ func Hello(id paw.Key, binding []byte) []byte {
 func GoodHello(id paw.Key, binding, hello []byte) bool {
 	return len(hello) == AuthSize && Match(id, binding, hello)
 }
+
+func Ack(id paw.Key, binding []byte) []byte {
+	s := id.Knead("nakis/ack", binding)
+	return s[:]
+}
+
+func GoodAck(id paw.Key, binding, ack []byte) bool {
+	return len(ack) == AuthSize && hmac.Equal(Ack(id, binding), ack)
+}

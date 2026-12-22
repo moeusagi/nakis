@@ -23,6 +23,8 @@ type sender struct {
 	aead  cipher.AEAD
 	base  [12]byte
 	seq   uint64
+	emask [epochSize]byte
+	smask [seqSize]byte
 	buf   []byte
 	pt    []byte
 	err   error
@@ -38,6 +40,8 @@ type receiver struct {
 	aead    cipher.AEAD
 	base    [12]byte
 	seq     uint64
+	emask   [epochSize]byte
+	smask   [seqSize]byte
 	buf     []byte
 	pt      []byte
 	pending []byte
@@ -59,11 +63,11 @@ func newAEAD(key [32]byte) (cipher.AEAD, error) {
 }
 
 func newConn(sendRaw net.Conn, sendK0 [32]byte, sendC2S bool, recvRaw net.Conn, recvK0 [32]byte, recvC2S bool, owned []net.Conn) (*Conn, error) {
-	return &Conn{
-		sender:   &sender{raw: sendRaw, k0: sendK0, dir: sendC2S},
-		receiver: &receiver{raw: recvRaw, k0: recvK0, dir: recvC2S},
-		owned:    owned,
-	}, nil
+	s := &sender{raw: sendRaw, k0: sendK0, dir: sendC2S}
+	s.emask = epochMask(sendK0, sendC2S)
+	r := &receiver{raw: recvRaw, k0: recvK0, dir: recvC2S}
+	r.emask = epochMask(recvK0, recvC2S)
+	return &Conn{sender: s, receiver: r, owned: owned}, nil
 }
 
 func newFullConn(h *Handshake) (*Conn, error) {
@@ -94,8 +98,9 @@ func makeNonce(base [12]byte, seq uint64) [12]byte {
 
 func makeAAD(epoch, seq uint64) [aadSize]byte {
 	var aad [aadSize]byte
-	binary.BigEndian.PutUint64(aad[:epochSize], epoch)
-	binary.BigEndian.PutUint64(aad[epochSize:], seq)
+	aad[0] = aadTag
+	binary.BigEndian.PutUint64(aad[1:1+epochSize], epoch)
+	binary.BigEndian.PutUint64(aad[1+epochSize:], seq)
 	return aad
 }
 
@@ -123,6 +128,7 @@ func (s *sender) setEpoch(epoch uint64) error {
 		return err
 	}
 	s.aead, s.base, s.epoch, s.ready = aead, base, epoch, true
+	s.smask = seqMask(s.k0, s.dir, epoch)
 	return nil
 }
 
@@ -136,6 +142,7 @@ func (r *receiver) setEpoch(epoch uint64) error {
 		return err
 	}
 	r.aead, r.base, r.epoch, r.ready = aead, base, epoch, true
+	r.smask = seqMask(r.k0, r.dir, epoch)
 	return nil
 }
 
@@ -169,8 +176,14 @@ func (s *sender) encode(epoch, seq uint64, p []byte) ([]byte, error) {
 		s.buf = s.buf[:need]
 	}
 	binary.BigEndian.PutUint16(s.buf[:2], uint16(frameLen))
-	binary.BigEndian.PutUint64(s.buf[2:2+epochSize], epoch)
-	binary.BigEndian.PutUint64(s.buf[2+epochSize:2+frameHeaderSize], seq)
+	var eh [epochSize]byte
+	binary.BigEndian.PutUint64(eh[:], epoch)
+	xorInto(eh[:], s.emask[:])
+	copy(s.buf[2:2+epochSize], eh[:])
+	var sh [seqSize]byte
+	binary.BigEndian.PutUint64(sh[:], seq)
+	xorInto(sh[:], s.smask[:])
+	copy(s.buf[2+epochSize:2+frameHeaderSize], sh[:])
 	nonce := makeNonce(s.base, seq)
 	aad := makeAAD(epoch, seq)
 	sealed := s.aead.Seal(s.buf[:2+frameHeaderSize], nonce[:], s.pt, aad[:])
@@ -206,11 +219,8 @@ func (r *receiver) decode(frame []byte) ([]byte, error) {
 	if len(frame) < minFrameLen || len(frame) > maxFrameLen {
 		return nil, fmt.Errorf("%w: frame length %d", ErrProtocol, len(frame))
 	}
+	xorInto(frame[:epochSize], r.emask[:])
 	epoch := binary.BigEndian.Uint64(frame[:epochSize])
-	seq := binary.BigEndian.Uint64(frame[epochSize:frameHeaderSize])
-	if seq != r.seq {
-		return nil, fmt.Errorf("%w: got %d want %d", ErrSequence, seq, r.seq)
-	}
 	now := epochOf(timeNow())
 	if !epochWithin(epoch, now) {
 		return nil, fmt.Errorf("%w: epoch %d now %d", ErrClock, epoch, now)
@@ -220,6 +230,11 @@ func (r *receiver) decode(frame []byte) ([]byte, error) {
 	}
 	if err := r.setEpoch(epoch); err != nil {
 		return nil, err
+	}
+	xorInto(frame[epochSize:frameHeaderSize], r.smask[:])
+	seq := binary.BigEndian.Uint64(frame[epochSize:frameHeaderSize])
+	if seq != r.seq {
+		return nil, fmt.Errorf("%w: got %d want %d", ErrSequence, seq, r.seq)
 	}
 	nonce := makeNonce(r.base, seq)
 	aad := makeAAD(epoch, seq)
