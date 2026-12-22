@@ -1,4 +1,4 @@
-package nudp
+package seal
 
 import (
 	"fmt"

@@ -1,4 +1,4 @@
-package nudp
+package seal
 
 import (
 	"crypto/hmac"
@@ -44,7 +44,7 @@ func hmacSum(key []byte, parts ...[]byte) [32]byte {
 func makeAuthKey(k paw.Key) ([32]byte, error) {
 	var zero [32]byte
 	if k.Zero() {
-		return zero, errors.New("nudp: key must not be all zero")
+		return zero, errors.New("seal: key must not be all zero")
 	}
 	return k.Knead(labelAuth), nil
 }

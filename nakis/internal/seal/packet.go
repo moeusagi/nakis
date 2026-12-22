@@ -1,4 +1,4 @@
-package nudp
+package seal
 
 import (
 	"crypto/cipher"
@@ -52,37 +52,23 @@ type receiver struct {
 type Conn struct {
 	sender   *sender
 	receiver *receiver
-	owned    []net.Conn
+	raw      net.Conn
 	closed   atomic.Bool
 	once     sync.Once
 	closeErr error
+	wmu      sync.Mutex
 }
 
 func newAEAD(key [32]byte) (cipher.AEAD, error) {
 	return chacha20poly1305.New(key[:])
 }
 
-func newConn(sendRaw net.Conn, sendK0 [32]byte, sendC2S bool, recvRaw net.Conn, recvK0 [32]byte, recvC2S bool, owned []net.Conn) (*Conn, error) {
-	s := &sender{raw: sendRaw, k0: sendK0, dir: sendC2S}
-	s.emask = epochMask(sendK0, sendC2S)
-	r := &receiver{raw: recvRaw, k0: recvK0, dir: recvC2S}
-	r.emask = epochMask(recvK0, recvC2S)
-	return &Conn{sender: s, receiver: r, owned: owned}, nil
-}
-
-func newFullConn(h *Handshake) (*Conn, error) {
-	if h.client {
-		return newConn(h.raw, h.k0, true, h.raw, h.k0, false, []net.Conn{h.raw})
-	}
-	return newConn(h.raw, h.k0, false, h.raw, h.k0, true, []net.Conn{h.raw})
-}
-
-func newPairedConn(sendRaw net.Conn, sendK0 [32]byte, sendC2S bool, recvRaw net.Conn, recvK0 [32]byte, recvC2S bool) (*Conn, error) {
-	owned := []net.Conn{sendRaw}
-	if recvRaw != sendRaw {
-		owned = append(owned, recvRaw)
-	}
-	return newConn(sendRaw, sendK0, sendC2S, recvRaw, recvK0, recvC2S, owned)
+func newConn(raw net.Conn, k0 [32]byte, client bool) (*Conn, error) {
+	s := &sender{raw: raw, k0: k0, dir: client}
+	s.emask = epochMask(k0, client)
+	r := &receiver{raw: raw, k0: k0, dir: !client}
+	r.emask = epochMask(k0, !client)
+	return &Conn{sender: s, receiver: r, raw: raw}, nil
 }
 
 func makeNonce(base [12]byte, seq uint64) [12]byte {
@@ -318,39 +304,42 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := c.sender.writePacket(p); err != nil {
-		return 0, err
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	done := 0
+	for len(p) > 0 {
+		n := len(p)
+		if n > maxPlain {
+			n = maxPlain
+		}
+		if err := c.sender.writePacket(p[:n]); err != nil {
+			return done, err
+		}
+		done += n
+		p = p[n:]
 	}
-	return len(p), nil
+	return done, nil
 }
 
 func (c *Conn) Close() error {
 	c.once.Do(func() {
 		c.closed.Store(true)
-		for _, raw := range c.owned {
-			if err := raw.Close(); err != nil && c.closeErr == nil {
-				c.closeErr = err
-			}
-		}
+		c.closeErr = c.raw.Close()
 	})
 	return c.closeErr
 }
 
-func (c *Conn) LocalAddr() net.Addr  { return c.sender.raw.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr { return c.sender.raw.RemoteAddr() }
+func (c *Conn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
 
 func (c *Conn) SetDeadline(t time.Time) error {
-	err := c.sender.raw.SetDeadline(t)
-	if e := c.receiver.raw.SetDeadline(t); err == nil {
-		err = e
-	}
-	return err
+	return c.raw.SetDeadline(t)
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	return c.receiver.raw.SetReadDeadline(t)
+	return c.raw.SetReadDeadline(t)
 }
 
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	return c.sender.raw.SetWriteDeadline(t)
+	return c.raw.SetWriteDeadline(t)
 }

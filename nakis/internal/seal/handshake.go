@@ -1,4 +1,4 @@
-package nudp
+package seal
 
 import (
 	"context"
@@ -26,21 +26,8 @@ type Den struct {
 
 type Call struct {
 	Key     paw.Key
-	Split   bool
 	Timeout time.Duration
 }
-
-type Handshake struct {
-	role    Role
-	session [sessionSize]byte
-	k0      [32]byte
-	raw     net.Conn
-	client  bool
-	used    bool
-}
-
-func (h *Handshake) Role() Role          { return h.role }
-func (h *Handshake) SessionID() [16]byte { return h.session }
 
 func sealPads(dst []byte, pads ...[]byte) []byte {
 	for _, p := range pads {
@@ -53,11 +40,10 @@ func sealPads(dst []byte, pads ...[]byte) []byte {
 	return dst
 }
 
-func makeTranscript(magic [magicSize]byte, epoch uint64, role Role, session [sessionSize]byte, cnonce, snonce [nonceSize]byte, pads ...[]byte) []byte {
+func makeTranscript(magic [magicSize]byte, epoch uint64, session [sessionSize]byte, cnonce, snonce [nonceSize]byte, pads ...[]byte) []byte {
 	eb := epochBytes(epoch)
-	t := make([]byte, 0, magicSize+1+epochSize+sessionSize+nonceSize+nonceSize+64)
+	t := make([]byte, 0, magicSize+epochSize+sessionSize+nonceSize+nonceSize+64)
 	t = append(t, magic[:]...)
-	t = append(t, byte(role))
 	t = append(t, eb[:]...)
 	t = append(t, session[:]...)
 	t = append(t, cnonce[:]...)
@@ -98,7 +84,7 @@ func handshakeDeadline(ctx context.Context, raw net.Conn, timeout time.Duration)
 
 func readExact(raw net.Conn, dst []byte) error {
 	if _, err := io.ReadFull(raw, dst); err != nil {
-		return fmt.Errorf("nudp handshake: %w", err)
+		return fmt.Errorf("seal handshake: %w", err)
 	}
 	return nil
 }
@@ -107,17 +93,17 @@ func writeExact(raw net.Conn, src []byte) error {
 	for len(src) > 0 {
 		n, err := raw.Write(src)
 		if err != nil {
-			return fmt.Errorf("nudp handshake: %w", err)
+			return fmt.Errorf("seal handshake: %w", err)
 		}
 		if n <= 0 {
-			return fmt.Errorf("nudp handshake: %w", io.ErrShortWrite)
+			return fmt.Errorf("seal handshake: %w", io.ErrShortWrite)
 		}
 		src = src[n:]
 	}
 	return nil
 }
 
-func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
+func Accept(ctx context.Context, raw net.Conn, cfg Den) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -134,11 +120,7 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 	}
 	var magic [magicSize]byte
 	copy(magic[:], head[:magicSize])
-	epoch := binary.BigEndian.Uint64(head[magicSize : magicSize+epochSize])
-	role := Role(head[magicSize+epochSize])
-	if !role.valid() {
-		return nil, ErrProtocol
-	}
+	epoch := binary.BigEndian.Uint64(head[magicSize:])
 	nowEpoch := epochOf(timeNow())
 	if !epochWithin(epoch, nowEpoch) {
 		return nil, fmt.Errorf("%w: epoch %d now %d", ErrClock, epoch, nowEpoch)
@@ -163,12 +145,12 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 	}
 
 	empty := [nonceSize]byte{}
-	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty, helloPad)
+	clientTranscript := makeTranscript(magic, epoch, session, cnonce, empty, helloPad)
 	wantHello := hmacProof(authKey, labelHello, clientTranscript)
 	if subtle.ConstantTimeCompare(proof, wantHello[:]) != 1 {
 		return nil, ErrAuth
 	}
-	if cfg.Replay != nil && !cfg.Replay.Check(session, role, timeNow()) {
+	if !cfg.Replay.Check(session, timeNow()) {
 		return nil, ErrReplay
 	}
 
@@ -177,7 +159,7 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 		return nil, err
 	}
 	replyPad := padBytes(maxHandshakePad)
-	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad)
+	transcript := makeTranscript(magic, epoch, session, cnonce, snonce, helloPad, replyPad)
 	reply := make([]byte, 0, replyHeadSize+1+len(replyPad))
 	reply = append(reply, 0)
 	reply = append(reply, snonce[:]...)
@@ -197,27 +179,27 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (*Handshake, error) {
 	if err != nil {
 		return nil, err
 	}
-	sealed := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad, confirmPad)
+	sealed := makeTranscript(magic, epoch, session, cnonce, snonce, helloPad, replyPad, confirmPad)
 	wantConfirm := hmacProof(authKey, labelConfirm, sealed)
 	if subtle.ConstantTimeCompare(confirm[:], wantConfirm[:]) != 1 {
 		return nil, ErrAuth
 	}
-
-	return &Handshake{
-		role:    role,
-		session: session,
-		k0:      deriveHandshakeKey(ek, sealed),
-		raw:     raw,
-	}, nil
+	k0 := deriveHandshakeKey(ek, sealed)
+	conn, err := newConn(raw, k0, false)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
-func clientHandshake(ctx context.Context, raw net.Conn, cfg Call, role Role, session [sessionSize]byte) (*Handshake, error) {
+func clientHandshake(ctx context.Context, raw net.Conn, cfg Call) ([32]byte, error) {
+	var zero [32]byte
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return zero, err
 	}
 	authKey, err := makeAuthKey(cfg.Key)
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
 	stop := handshakeDeadline(ctx, raw, cfg.Timeout)
 	defer stop()
@@ -226,215 +208,86 @@ func clientHandshake(ctx context.Context, raw net.Conn, cfg Call, role Role, ses
 	ek := epochKey(authKey, epoch)
 	var magic [magicSize]byte
 	if err := randomBytes(magic[:]); err != nil {
-		return nil, err
+		return zero, err
+	}
+	var session [sessionSize]byte
+	if err := randomBytes(session[:]); err != nil {
+		return zero, err
 	}
 	var cnonce [nonceSize]byte
 	if err := randomBytes(cnonce[:]); err != nil {
-		return nil, err
+		return zero, err
 	}
 	empty := [nonceSize]byte{}
 	helloPad := padBytes(maxHandshakePad)
-	clientTranscript := makeTranscript(magic, epoch, role, session, cnonce, empty, helloPad)
+	clientTranscript := makeTranscript(magic, epoch, session, cnonce, empty, helloPad)
 	helloProof := hmacProof(authKey, labelHello, clientTranscript)
 	eb := epochBytes(epoch)
 	hello := make([]byte, 0, helloHeadSize+helloBodySize+1+len(helloPad))
 	hello = append(hello, magic[:]...)
 	hello = append(hello, eb[:]...)
-	hello = append(hello, byte(role))
 	hello = append(hello, session[:]...)
 	hello = append(hello, cnonce[:]...)
 	hello = append(hello, helloProof[:]...)
 	hello = append(hello, byte(len(helloPad)))
 	hello = append(hello, helloPad...)
 	if err := writeExact(raw, hello); err != nil {
-		return nil, err
+		return zero, err
 	}
 
 	var reply [replyHeadSize]byte
 	if err := readExact(raw, reply[:]); err != nil {
-		return nil, err
+		return zero, err
 	}
 	if reply[0] != 0 {
-		return nil, ErrAuth
+		return zero, ErrAuth
 	}
 	var snonce [nonceSize]byte
 	copy(snonce[:], reply[1:1+nonceSize])
 	serverProof := reply[1+nonceSize:]
 	replyPad, err := readPad(raw, maxHandshakePad)
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
-	transcript := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad)
+	transcript := makeTranscript(magic, epoch, session, cnonce, snonce, helloPad, replyPad)
 	wantReply := hmacProof(authKey, labelReply, transcript)
 	if subtle.ConstantTimeCompare(serverProof, wantReply[:]) != 1 {
-		return nil, ErrAuth
+		return zero, ErrAuth
 	}
 
 	confirmPad := padBytes(maxHandshakePad)
-	sealed := makeTranscript(magic, epoch, role, session, cnonce, snonce, helloPad, replyPad, confirmPad)
+	sealed := makeTranscript(magic, epoch, session, cnonce, snonce, helloPad, replyPad, confirmPad)
 	confirm := hmacProof(authKey, labelConfirm, sealed)
 	msg := make([]byte, 0, confirmSize+1+len(confirmPad))
 	msg = append(msg, confirm[:]...)
 	msg = append(msg, byte(len(confirmPad)))
 	msg = append(msg, confirmPad...)
 	if err := writeExact(raw, msg); err != nil {
-		return nil, err
+		return zero, err
 	}
-	return &Handshake{
-		role:    role,
-		session: session,
-		k0:      deriveHandshakeKey(ek, sealed),
-		raw:     raw,
-		client:  true,
-	}, nil
+	return deriveHandshakeKey(ek, sealed), nil
 }
 
 func Dial(ctx context.Context, dial func(context.Context) (net.Conn, error), cfg Call) (net.Conn, error) {
 	if dial == nil {
-		return nil, errors.New("nudp: nil dialer")
+		return nil, errors.New("seal: nil dialer")
 	}
 	if _, err := makeAuthKey(cfg.Key); err != nil {
 		return nil, err
 	}
-	if cfg.Timeout <= 0 {
-		cfg.Timeout = DefaultHandshakeTimeout
-	}
-	var session [sessionSize]byte
-	if err := randomBytes(session[:]); err != nil {
+	raw, err := dial(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if !cfg.Split {
-		raw, err := dial(ctx)
-		if err != nil {
-			return nil, err
-		}
-		hs, err := clientHandshake(ctx, raw, cfg, RoleFull, session)
-		if err != nil {
-			_ = raw.Close()
-			return nil, err
-		}
-		return hs.FullConn()
-	}
-	return dialSplit(ctx, dial, cfg, session)
-}
-
-type dialResult struct {
-	c   net.Conn
-	err error
-}
-
-type handshakeResult struct {
-	hs  *Handshake
-	err error
-}
-
-func dialSplit(ctx context.Context, dial func(context.Context) (net.Conn, error), cfg Call, session [sessionSize]byte) (net.Conn, error) {
-	dctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	ch := make(chan dialResult, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			c, err := dial(dctx)
-			ch <- dialResult{c: c, err: err}
-		}()
-	}
-	raws := make([]net.Conn, 2)
-	var firstErr error
-	for i := 0; i < 2; i++ {
-		r := <-ch
-		if r.err != nil {
-			if r.c != nil {
-				_ = r.c.Close()
-			}
-			if firstErr == nil {
-				firstErr = r.err
-			}
-			cancel()
-			continue
-		}
-		raws[i] = r.c
-	}
-	if firstErr != nil {
-		for _, c := range raws {
-			if c != nil {
-				_ = c.Close()
-			}
-		}
-		return nil, firstErr
-	}
-
-	hsCh := make(chan handshakeResult, 2)
-	roles := [2]Role{RoleUp, RoleDown}
-	for i := 0; i < 2; i++ {
-		raw, role := raws[i], roles[i]
-		go func() {
-			hs, err := clientHandshake(ctx, raw, cfg, role, session)
-			hsCh <- handshakeResult{hs: hs, err: err}
-		}()
-	}
-	var ups, downs *Handshake
-	for i := 0; i < 2; i++ {
-		r := <-hsCh
-		if r.err != nil {
-			if firstErr == nil {
-				firstErr = r.err
-			}
-			for _, c := range raws {
-				_ = c.Close()
-			}
-			continue
-		}
-		if r.hs.role == RoleUp {
-			ups = r.hs
-		} else {
-			downs = r.hs
-		}
-	}
-	if firstErr != nil {
-		for _, c := range raws {
-			_ = c.Close()
-		}
-		return nil, firstErr
-	}
-	conn, err := PairClient(ups, downs)
+	k0, err := clientHandshake(ctx, raw, cfg)
 	if err != nil {
-		for _, c := range raws {
-			_ = c.Close()
-		}
+		_ = raw.Close()
+		return nil, err
+	}
+	conn, err := newConn(raw, k0, true)
+	if err != nil {
+		_ = raw.Close()
 		return nil, err
 	}
 	return conn, nil
-}
-
-func (h *Handshake) FullConn() (net.Conn, error) {
-	if h.role != RoleFull {
-		return nil, fmt.Errorf("%w: role %s is not full", ErrProtocol, h.role)
-	}
-	if h.used {
-		return nil, errors.New("nudp: handshake already used")
-	}
-	h.used = true
-	return newFullConn(h)
-}
-
-func PairClient(up, down *Handshake) (net.Conn, error) {
-	if up == nil || down == nil || !up.client || !down.client || up.role != RoleUp || down.role != RoleDown || up.session != down.session {
-		return nil, ErrProtocol
-	}
-	if up.used || down.used {
-		return nil, errors.New("nudp: handshake already used")
-	}
-	up.used, down.used = true, true
-	return newPairedConn(up.raw, up.k0, true, down.raw, down.k0, false)
-}
-
-func PairServer(up, down *Handshake) (net.Conn, error) {
-	if up == nil || down == nil || up.client || down.client || up.role != RoleUp || down.role != RoleDown || up.session != down.session {
-		return nil, ErrProtocol
-	}
-	if up.used || down.used {
-		return nil, errors.New("nudp: handshake already used")
-	}
-	up.used, down.used = true, true
-	return newPairedConn(down.raw, down.k0, false, up.raw, up.k0, true)
 }

@@ -41,14 +41,11 @@ type Tune struct {
 	HalfCloseTimeout time.Duration
 	InitialWindow    int
 	MaxWindow        int
-	Packet           bool
-	RetireAfter      time.Duration
 }
 
 type Den struct {
 	conn   io.ReadWriteCloser
 	client bool
-	packet bool
 
 	mu      sync.Mutex
 	streams map[uint32]*Wisp
@@ -110,14 +107,10 @@ func ClientAccepting(conn io.ReadWriteCloser) *Den {
 }
 
 func newDen(conn io.ReadWriteCloser, client, accept bool, o Tune) *Den {
-	ra := retireAfter
-	if o.RetireAfter != 0 {
-		ra = o.RetireAfter
-	}
 	s := &Den{
 		conn:          conn,
 		client:        client,
-		packet:        o.Packet,
+		retireAfter:   retireAfter,
 		streams:       make(map[uint32]*Wisp),
 		nextID:        1,
 		done:          make(chan struct{}),
@@ -127,7 +120,6 @@ func newDen(conn io.ReadWriteCloser, client, accept bool, o Tune) *Den {
 		probeAfter:    defaultDur(o.ProbeAfter, probeAfter),
 		silentPing:    defaultDur(o.SilentPing, silentPing),
 		pongTimeout:   defaultDur(o.PongTimeout, pongTimeout),
-		retireAfter:   ra,
 		halfClose:     defaultDur(o.HalfCloseTimeout, 2*time.Minute),
 		initialWindow: defaultInt(o.InitialWindow, initialWindow),
 		maxWindow:     defaultInt(o.MaxWindow, maxWindow),
@@ -308,18 +300,12 @@ func (s *Den) puffIt(id uint32, p []byte) error {
 func (s *Den) schedule(st *Wisp) {
 	s.wmu.Lock()
 	if !st.queued {
-		if st.noCoalesce.Load() {
-			st.queueSmall = false
-			st.queued = true
-			s.pushFast(st)
-		} else {
-			st.mu.Lock()
-			small := st.credit > 0 && len(st.out) > 0 && len(st.out) <= 2048
-			st.mu.Unlock()
-			st.queueSmall = small
-			st.queued = true
-			s.push(st)
-		}
+		st.mu.Lock()
+		small := st.credit > 0 && len(st.out) > 0 && len(st.out) <= 2048
+		st.mu.Unlock()
+		st.queueSmall = small
+		st.queued = true
+		s.push(st)
 	}
 	s.wmu.Unlock()
 	notify(s.wake)
@@ -522,43 +508,6 @@ func (s *Den) writeLoop() {
 			queued, streams, small := s.scan()
 			if urgent == 0 && fast == 0 && queued == 0 {
 				break
-			}
-			if s.packet {
-				isUrgent := urgent > 0
-				if isUrgent {
-					buf = s.drainUrgent()
-				} else {
-					buf = s.batchFast(buf[:0])
-				}
-				if len(buf) == 0 {
-					buf = s.batch(buf[:0], maxPayload+headerSize, maxPayload)
-					if len(buf) == 0 {
-						break
-					}
-				}
-				rtt := time.Duration(s.rtt.Load())
-				off := 0
-				for _, end := range frameEnds(buf) {
-					if end <= off {
-						continue
-					}
-					t0 := time.Now()
-					if err := s.writeChunk(buf[off:end]); err != nil {
-						s.fail(err)
-						return
-					}
-					if !isUrgent {
-						s.report(scheduler.Whiff{Bytes: end - off, Queued: queued, Streams: streams, Small: small, Frames: 1, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: true})
-					}
-					off = end
-				}
-				if off < len(buf) {
-					if err := s.writeChunk(buf[off:]); err != nil {
-						s.fail(err)
-						return
-					}
-				}
-				continue
 			}
 			if fast > 0 {
 				if urgent > 0 {

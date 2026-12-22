@@ -366,11 +366,9 @@ func Hatch(cfg config.Client, logger *slog.Logger) (*Kitten, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	isNudp := cfg.Transport == "nudp"
+	enc := cfg.Security == "enc"
 	var tlsCfg *tls.Config
-	if isNudp {
-		cfg.MaxCarriers = 1
-	} else {
+	if !enc {
 		tlsCfg, err = secure.ClientTLS(secure.ClientKit{
 			ServerName: cfg.SNI,
 			Pins:       cfg.TLSPins,
@@ -406,8 +404,7 @@ func Hatch(cfg config.Client, logger *slog.Logger) (*Kitten, error) {
 	k.scout = &scout{
 		key:       key,
 		tlsCfg:    tlsCfg,
-		nudp:      isNudp,
-		nudpSplit: cfg.NUDPSplit,
+		enc:       enc,
 		handshake: handshakeTimeoutDefault,
 		step:      raceStep,
 		dns:       resolver.HatchNest(5*time.Second, dohLookup(doh.Open(cfg.DoH))),
@@ -432,7 +429,7 @@ func Hatch(cfg config.Client, logger *slog.Logger) (*Kitten, error) {
 		}
 		k.scout.servers = append(k.scout.servers, hostPort{host, port})
 	}
-	logger.Info("にゃ～クライアントの準備ができたよ", "server", cfg.Server, "transport", cfg.Transport, "ech", cfg.ECHConfig != "", "pinned", len(cfg.TLSPins) > 0)
+	logger.Info("にゃ～クライアントの準備ができたよ", "server", cfg.Server, "security", cfg.Security, "ech", cfg.ECHConfig != "", "pinned", len(cfg.TLSPins) > 0)
 	return k, nil
 }
 
@@ -951,8 +948,7 @@ type scout struct {
 	dialer    net.Dialer
 	key       paw.Key
 	tlsCfg    *tls.Config
-	nudp      bool
-	nudpSplit bool
+	enc       bool
 	handshake time.Duration
 	step      time.Duration
 	dns       *resolver.Nest
@@ -1086,8 +1082,8 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 }
 func (s *scout) dialTo(ctx context.Context, addr string) (*carrier, error) {
 	start := time.Now()
-	if s.nudp {
-		c, err := s.dialNudp(ctx, addr)
+	if s.enc {
+		c, err := s.dialSeal(ctx, addr)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.grade(addr, 0, false)

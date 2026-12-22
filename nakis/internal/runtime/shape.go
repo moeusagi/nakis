@@ -105,28 +105,11 @@ func clampInt(v, lo, hi int) int {
 }
 
 func clientMuxOptions(cfg config.Client, tuner *autotune.Tuner) nmux.Tune {
-	if cfg.Transport == "nudp" {
-		return packetMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, tuner)
-	}
 	return buildMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
 }
 
 func serverMuxOptions(cfg config.Server, tuner *autotune.Tuner) nmux.Tune {
-	if cfg.Transport == "nudp" {
-		return packetMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, tuner)
-	}
 	return buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, tuner)
-}
-
-func packetMuxOptions(up bool, maxStreams, window, maxWindow int, tuner *autotune.Tuner) nmux.Tune {
-	sendPack := 32 << 10
-	if up {
-		sendPack = 20 << 10
-	}
-	o := buildMuxOptions(up, maxStreams, window, maxWindow, sendPack, 512, nil, tuner)
-	o.Packet = true
-	o.RetireAfter = -1
-	return o
 }
 
 func dohLookup(r *doh.Cloud) func(context.Context, string) ([]net.IPAddr, error) {

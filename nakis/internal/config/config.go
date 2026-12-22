@@ -30,8 +30,7 @@ type Client struct {
 	Listen      string   `json:"listen"`
 	Server      string   `json:"server"`
 	Key         string   `json:"key"`
-	Transport   string   `json:"transport"`
-	NUDPSplit   bool     `json:"nudp_split"`
+	Security    string   `json:"security"`
 	LogLevel    string   `json:"log_level"`
 	SNI         string   `json:"sni"`
 	TLSPins     []string `json:"tls_pins"`
@@ -49,7 +48,7 @@ type Client struct {
 type Server struct {
 	Listen     string   `json:"listen"`
 	Key        string   `json:"key"`
-	Transport  string   `json:"transport"`
+	Security   string   `json:"security"`
 	DoH        []string `json:"doh"`
 	LogLevel   string   `json:"log_level"`
 	TLSCert    string   `json:"tls_cert"`
@@ -65,7 +64,7 @@ type Server struct {
 
 func CozyClient() Client {
 	return Client{
-		Transport:   "tcp",
+		Security:    "tls",
 		MaxCarriers: 32,
 		MaxStreams:  128,
 		Window:      256 << 10,
@@ -79,7 +78,7 @@ func CozyClient() Client {
 
 func CozyServer() Server {
 	return Server{
-		Transport:  "tcp",
+		Security:   "tls",
 		MaxStreams: 1024,
 		Window:     256 << 10,
 		MaxWindow:  8 << 20,
@@ -222,12 +221,12 @@ func (c *Client) Tidy() error {
 		return err
 	}
 	c.Server = servers
-	c.Transport = strings.ToLower(strings.TrimSpace(c.Transport))
-	if c.Transport == "" {
-		c.Transport = "tcp"
+	c.Security = strings.ToLower(strings.TrimSpace(c.Security))
+	if c.Security == "" {
+		c.Security = "tls"
 	}
-	if c.Transport != "tcp" && c.Transport != "nudp" {
-		return fmt.Errorf("transport must be \"tcp\" or \"nudp\", got %q", c.Transport)
+	if c.Security != "tls" && c.Security != "enc" {
+		return fmt.Errorf("security must be \"tls\" or \"enc\", got %q", c.Security)
 	}
 	c.Listen = MendListen(c.Listen)
 	if err := normListen(c.Listen); err != nil {
@@ -245,11 +244,8 @@ func (c *Client) Tidy() error {
 	if err := okRange("max_window", c.MaxWindow, c.Window, 256<<20); err != nil {
 		return err
 	}
-	if c.Transport == "tcp" && c.NUDPSplit {
-		return errors.New("nudp_split needs transport \"nudp\"")
-	}
-	switch c.Transport {
-	case "tcp":
+	switch c.Security {
+	case "tls":
 		if c.SNI != "" {
 			if c.SNI, err = normHost(c.SNI); err != nil {
 				return fmt.Errorf("sni: %w", err)
@@ -274,23 +270,19 @@ func (c *Client) Tidy() error {
 		if c.ECHConfig != "" && c.SNI == "" {
 			return errors.New("ech needs \"sni\"")
 		}
-		if err := okRange("send_pack", c.SendPack, 1024, 65535); err != nil {
-			return err
-		}
-		if err := okRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
-			return err
-		}
-		if err := shapeOK(c.ShapeUp); err != nil {
-			return err
-		}
-	case "nudp":
+	case "enc":
 		if c.SNI != "" || len(c.TLSPins) != 0 || c.ECHConfig != "" {
-			return errors.New("tls fields are not supported with transport \"nudp\"")
+			return errors.New("TLS fields are not supported with security \"enc\"")
 		}
-		if c.SendPack != 20<<10 || c.SendTail != 512 || len(c.ShapeUp) != 0 {
-			return errors.New("send_pack, send_tail and shape_up are not supported with transport \"nudp\"")
-		}
-		c.MaxCarriers = 1
+	}
+	if err := okRange("send_pack", c.SendPack, 1024, 65535); err != nil {
+		return err
+	}
+	if err := okRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
+		return err
+	}
+	if err := shapeOK(c.ShapeUp); err != nil {
+		return err
 	}
 	if err := dohOK(c.DoH); err != nil {
 		return err
@@ -305,12 +297,12 @@ func (s *Server) Tidy() error {
 		return fmt.Errorf("key: %w", err)
 	}
 	s.Key = key.String()
-	s.Transport = strings.ToLower(strings.TrimSpace(s.Transport))
-	if s.Transport == "" {
-		s.Transport = "tcp"
+	s.Security = strings.ToLower(strings.TrimSpace(s.Security))
+	if s.Security == "" {
+		s.Security = "tls"
 	}
-	if s.Transport != "tcp" && s.Transport != "nudp" {
-		return fmt.Errorf("transport must be \"tcp\" or \"nudp\", got %q", s.Transport)
+	if s.Security != "tls" && s.Security != "enc" {
+		return fmt.Errorf("security must be \"tls\" or \"enc\", got %q", s.Security)
 	}
 	s.Listen = MendListen(s.Listen)
 	if err := normListen(s.Listen); err != nil {
@@ -333,17 +325,8 @@ func (s *Server) Tidy() error {
 	if err := okRange("max_window", s.MaxWindow, s.Window, 256<<20); err != nil {
 		return err
 	}
-	switch s.Transport {
-	case "tcp":
-		if err := okRange("send_pack", s.SendPack, 1024, 65535); err != nil {
-			return err
-		}
-		if err := okRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
-			return err
-		}
-		if err := shapeOK(s.ShapeUp); err != nil {
-			return err
-		}
+	switch s.Security {
+	case "tls":
 		for i, k := range s.ECHKeys {
 			conf, err := base64.StdEncoding.DecodeString(k.Config)
 			if err != nil || len(conf) == 0 {
@@ -357,13 +340,19 @@ func (s *Server) Tidy() error {
 		if s.TLSCert == "" || s.TLSKey == "" {
 			return errors.New("tls needs tls_cert and tls_key (make them with: nakis cert)")
 		}
-	case "nudp":
+	case "enc":
 		if s.TLSCert != "" || s.TLSKey != "" || len(s.ECHKeys) != 0 {
-			return errors.New("tls fields are not supported with transport \"nudp\"")
+			return errors.New("TLS fields are not supported with security \"enc\"")
 		}
-		if s.SendPack != 32<<10 || s.SendTail != 512 || len(s.ShapeUp) != 0 {
-			return errors.New("send_pack, send_tail and shape_up are not supported with transport \"nudp\"")
-		}
+	}
+	if err := okRange("send_pack", s.SendPack, 1024, 65535); err != nil {
+		return err
+	}
+	if err := okRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
+		return err
+	}
+	if err := shapeOK(s.ShapeUp); err != nil {
+		return err
 	}
 	if err := dohOK(s.DoH); err != nil {
 		return err

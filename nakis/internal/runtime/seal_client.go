@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"github.com/n-yarvex/nakis/internal/nmux"
-	"github.com/n-yarvex/nakis/internal/nudp"
+	"github.com/n-yarvex/nakis/internal/seal"
 )
 
-func (s *scout) dialNudp(ctx context.Context, addr string) (*carrier, error) {
+func (s *scout) dialSeal(ctx context.Context, addr string) (*carrier, error) {
 	dial := func(dctx context.Context) (net.Conn, error) {
 		raw, err := s.dialer.DialContext(dctx, "tcp", addr)
 		if err == nil {
@@ -17,9 +17,8 @@ func (s *scout) dialNudp(ctx context.Context, addr string) (*carrier, error) {
 		}
 		return raw, err
 	}
-	conn, err := nudp.Dial(ctx, dial, nudp.Call{
+	conn, err := seal.Dial(ctx, dial, seal.Call{
 		Key:     s.key,
-		Split:   s.nudpSplit,
 		Timeout: s.handshake,
 	})
 	if err != nil {

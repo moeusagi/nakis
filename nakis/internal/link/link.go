@@ -18,17 +18,14 @@ import (
 	"github.com/n-yarvex/nakis/internal/secure"
 )
 
-const (
-	linkScheme  = "nakis://"
-	linkVersion = 4
-)
+const linkScheme = "nakis://"
 
 type Bud struct {
 	Name   string
 	Config config.Client
 }
 
-var linkBits = []string{"v", "transport", "nudp_split", "sni", "pin", "ech", "alt"}
+var linkBits = []string{"security", "sni", "pin", "ech", "alt"}
 
 func esc(s string) string {
 	s = url.QueryEscape(s)
@@ -54,9 +51,9 @@ func MakeLink(c config.Client, name string) (string, error) {
 		return "", err
 	}
 	servers := strings.Split(list, ",")
-	nudpTransport := c.Transport == "nudp"
+	enc := c.Security == "enc"
 	sni := ""
-	if !nudpTransport && c.SNI != "" {
+	if !enc && c.SNI != "" {
 		if sni, err = config.CleanHost(c.SNI); err != nil {
 			return "", fmt.Errorf("sni: %w", err)
 		}
@@ -66,16 +63,13 @@ func MakeLink(c config.Client, name string) (string, error) {
 		return "", fmt.Errorf("key: %w", err)
 	}
 	q := map[string]string{}
-	if nudpTransport {
-		q["transport"] = "nudp"
-		if c.NUDPSplit {
-			q["nudp_split"] = "1"
-		}
+	if enc {
+		q["security"] = "enc"
 	}
 	if sni != "" {
 		q["sni"] = sni
 	}
-	if !nudpTransport && len(c.TLSPins) > 0 {
+	if !enc && len(c.TLSPins) > 0 {
 		pins := make([]string, len(c.TLSPins))
 		for i, p := range c.TLSPins {
 			if pins[i], err = secure.CleanPin(p); err != nil {
@@ -84,7 +78,7 @@ func MakeLink(c config.Client, name string) (string, error) {
 		}
 		q["pin"] = strings.Join(pins, ",")
 	}
-	if !nudpTransport && c.ECHConfig != "" {
+	if !enc && c.ECHConfig != "" {
 		raw, err := base64.StdEncoding.DecodeString(c.ECHConfig)
 		if err != nil {
 			return "", fmt.Errorf("ech_config: %w", err)
@@ -99,15 +93,21 @@ func MakeLink(c config.Client, name string) (string, error) {
 	b.WriteString(k.String())
 	b.WriteByte('@')
 	b.WriteString(servers[0])
-	b.WriteString("?v=")
-	b.WriteString(strconv.Itoa(linkVersion))
-	for _, k := range linkBits[1:] {
-		if v, ok := q[k]; ok {
-			b.WriteByte('&')
-			b.WriteString(k)
-			b.WriteByte('=')
-			b.WriteString(esc(v))
+	first := true
+	for _, k := range linkBits {
+		v, ok := q[k]
+		if !ok {
+			continue
 		}
+		if first {
+			b.WriteByte('?')
+			first = false
+		} else {
+			b.WriteByte('&')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(esc(v))
 	}
 	if name != "" {
 		b.WriteByte('#')
@@ -152,7 +152,7 @@ func ReadLink(s string) (Bud, error) {
 	if err != nil {
 		return n, fmt.Errorf("bad query: %w", err)
 	}
-	allowed := map[string]bool{"v": true, "transport": true, "nudp_split": true, "sni": true, "pin": true, "ech": true, "alt": true}
+	allowed := map[string]bool{"security": true, "sni": true, "pin": true, "ech": true, "alt": true}
 	for k, vals := range q {
 		if !allowed[k] {
 			return n, fmt.Errorf("unknown link parameter %q", k)
@@ -163,14 +163,6 @@ func ReadLink(s string) (Bud, error) {
 		if vals[0] == "" {
 			return n, fmt.Errorf("link parameter %q must not be empty", k)
 		}
-	}
-	vs, ok := q["v"]
-	if !ok {
-		return n, errors.New("link version is required")
-	}
-	ver, err := strconv.Atoi(vs[0])
-	if err != nil || ver != linkVersion {
-		return n, fmt.Errorf("unsupported link version %q", vs[0])
 	}
 	c := config.CozyClient()
 	c.Key = key.String()
@@ -192,24 +184,14 @@ func ReadLink(s string) (Bud, error) {
 	if c.Server, err = config.CleanServers(c.Server); err != nil {
 		return n, err
 	}
-	if v := q.Get("transport"); v != "" {
+	if v := q.Get("security"); v != "" {
 		switch v {
-		case "tcp":
-			c.Transport = "tcp"
-		case "nudp":
-			c.Transport = "nudp"
+		case "tls":
+			c.Security = "tls"
+		case "enc":
+			c.Security = "enc"
 		default:
-			return n, fmt.Errorf("transport: want tcp or nudp, got %q", v)
-		}
-	}
-	if v := q.Get("nudp_split"); v != "" {
-		switch v {
-		case "1", "true":
-			c.NUDPSplit = true
-		case "0", "false":
-			c.NUDPSplit = false
-		default:
-			return n, errors.New("nudp_split must be 1 or 0")
+			return n, fmt.Errorf("security: want tls or enc, got %q", v)
 		}
 	}
 	if v := q.Get("sni"); v != "" {
@@ -286,8 +268,8 @@ func MakeBud(s config.Server, host, sni string, port int) (config.Client, error)
 		}
 	}
 	c.Server = net.JoinHostPort(host, strconv.Itoa(port))
-	if s.Transport == "nudp" {
-		c.Transport = "nudp"
+	if s.Security == "enc" {
+		c.Security = "enc"
 		return c, c.Tidy()
 	}
 	c.SNI = sni

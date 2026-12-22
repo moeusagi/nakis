@@ -23,6 +23,7 @@ import (
 	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/protocol"
 	"github.com/n-yarvex/nakis/internal/resolver"
+	"github.com/n-yarvex/nakis/internal/seal"
 	"github.com/n-yarvex/nakis/internal/secure"
 )
 
@@ -35,19 +36,19 @@ const (
 type connMark struct{ busy atomic.Int32 }
 
 type Lair struct {
-	cfg       config.Server
-	key       paw.Key
-	puffMem   atomic.Int64
-	streamMem atomic.Int64
-	slots     chan struct{}
-	hsSlots   chan struct{}
-	names     *resolver.Nest
-	logger    *slog.Logger
-	doh       *doh.Cloud
-	tlsCfg    *tls.Config
-	nudp      *nudpState
-	tuner     *autotune.Tuner
-	muxOpts   nmux.Tune
+	cfg        config.Server
+	key        paw.Key
+	puffMem    atomic.Int64
+	streamMem  atomic.Int64
+	slots      chan struct{}
+	hsSlots    chan struct{}
+	names      *resolver.Nest
+	logger     *slog.Logger
+	doh        *doh.Cloud
+	tlsCfg     *tls.Config
+	sealReplay *seal.ReplayCache
+	tuner      *autotune.Tuner
+	muxOpts    nmux.Tune
 
 	mu       sync.Mutex
 	conns    map[net.Conn]*connMark
@@ -65,8 +66,8 @@ func Burrow(cfg config.Server, logger *slog.Logger) (*Lair, error) {
 		logger = slog.Default()
 	}
 	l := &Lair{cfg: cfg, key: key, slots: make(chan struct{}, maxConnsDefault), hsSlots: make(chan struct{}, handshakeSlotLimit), logger: logger, conns: map[net.Conn]*connMark{}, sessions: map[*nmux.Den]struct{}{}}
-	if cfg.Transport == "nudp" {
-		l.nudp = newNudpState(key)
+	if cfg.Security == "enc" {
+		l.sealReplay = seal.NewReplayCache(0)
 	} else {
 		l.tlsCfg, err = secure.ServerTLS(secure.ServerKit{CertFile: cfg.TLSCert, KeyFile: cfg.TLSKey, ECHKeys: cfg.ECHKeys})
 		if err != nil {
@@ -81,7 +82,7 @@ func Burrow(cfg config.Server, logger *slog.Logger) (*Lair, error) {
 	for _, addr := range cfg.DoH {
 		logger.Info("行き先を調べる DNS のお手伝いさんが来たよ", "server", addr)
 	}
-	logger.Info("にゃんこ屋さんのサーバー、準備OKだよ", "listen", cfg.Listen, "transport", cfg.Transport, "ech_keys", len(cfg.ECHKeys), "doh", len(cfg.DoH))
+	logger.Info("にゃんこ屋さんのサーバー、準備OKだよ", "listen", cfg.Listen, "security", cfg.Security, "ech_keys", len(cfg.ECHKeys), "doh", len(cfg.DoH))
 	return l, nil
 }
 
@@ -263,8 +264,8 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 	}
 	defer release()
 	tuneConn(raw)
-	if l.nudp != nil {
-		l.handleNudp(ctx, raw, mark, release)
+	if l.sealReplay != nil {
+		l.handleSeal(ctx, raw, mark, release)
 		return
 	}
 	tc, br, bind, ok := l.welcome(ctx, raw)

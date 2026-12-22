@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -42,8 +41,6 @@ type Wisp struct {
 	queued     bool
 	queueSmall bool
 	next       *Wisp
-
-	noCoalesce atomic.Bool
 }
 
 var errWriteClosed = errors.New("mux: write after CloseWrite")
@@ -64,9 +61,6 @@ func newWisp(s *Den, id uint32, kind byte, addr []byte) *Wisp {
 		window: w, credit: safeInitialCredit, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
 	}
-	if s.packet {
-		st.noCoalesce.Store(true)
-	}
 	return st
 }
 
@@ -78,13 +72,6 @@ func (st *Wisp) announceWindow() error {
 		return nil
 	}
 	return st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
-}
-
-func (st *Wisp) NoCuddle(v bool) {
-	if st.sess.packet {
-		v = true
-	}
-	st.noCoalesce.Store(v)
 }
 
 func (st *Wisp) Kind() byte   { return st.kind }

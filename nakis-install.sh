@@ -104,25 +104,25 @@ validate() {
             [ -n "$b" ] && [[ "$b" =~ ^[0-9A-Fa-f:.]+$ ]] ;;
     name)   [ "${#v}" -le 60 ] && [[ "$v" != *[\"\\\&\#\?%\$\`]* ]] && [[ "$v" =~ ^[^[:cntrl:]]+$ ]] ;;
     tls)    [ "$v" = self ] || [ "$v" = own ] ;;
-    transport) [ "$v" = tcp ] || [ "$v" = nudp ] ;;
+    security) [ "$v" = tls ] || [ "$v" = enc ] ;;
     file)   [ -f "$v" ] && [ -r "$v" ] ;;
     *)      return 1 ;;
   esac
 }
 
 
-KEYS=(HOSTS PORT PUBLIC_PORT BIND KEY NODE_NAME TRANSPORT TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
+KEYS=(HOSTS PORT PUBLIC_PORT BIND KEY NODE_NAME SECURITY TLS_MODE CERT_SRC KEY_SRC SNI ECH ECH_PUBLIC DOH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL SHAPE_UP)
 
 set_defaults() {
   HOSTS=; PORT=8443; PUBLIC_PORT=; BIND=0.0.0.0; KEY=; NODE_NAME=nakis
-  TRANSPORT=tcp; TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
+  SECURITY=tls; TLS_MODE=self; CERT_SRC=; KEY_SRC=; SNI=; ECH=0; ECH_PUBLIC=cloudflare-ech.com
   DOH=; LOG_LEVEL=info; MAX_STREAMS=1024; WINDOW=262144; MAX_WINDOW=8388608; SEND_PACK=32768; SEND_TAIL=512; SHAPE_UP=[]
 }
 
 kind_of() {
   case "$1" in
     HOSTS) echo hosts ;; PORT|PUBLIC_PORT) echo port ;; BIND) echo bind ;; KEY) echo key ;;
-    NODE_NAME) echo name ;; TRANSPORT) echo transport ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
+    NODE_NAME) echo name ;; SECURITY) echo security ;; TLS_MODE) echo tls ;; CERT_SRC|KEY_SRC) echo file ;; SNI|ECH_PUBLIC) echo host ;;
     ECH) echo bit ;; DOH) echo doh ;; MAX_STREAMS) echo int:1:8192 ;; WINDOW) echo int:16384:268435456 ;; MAX_WINDOW) echo int:16384:268435456 ;; SEND_PACK) echo int:1024:65535 ;; SEND_TAIL) echo int:0:65534 ;; SHAPE_UP) echo shape ;;
     LOG_LEVEL) echo level ;;
   esac
@@ -453,7 +453,7 @@ make_ech() {
 
 render_server_json() {
   local listen=$BIND doh= first=1 d ech_json=
-  if [ "$ECH" = 1 ]; then
+  if [ "$SECURITY" = tls ] && [ "$ECH" = 1 ]; then
     ech_json=$(cat "$CONF/ech_keys.json" 2>/dev/null) && [ -n "$ech_json" ] || { warn "read ech_keys failed"; return 1; }
   fi
   if [[ "$listen" == \[*\] ]]; then listen=${listen#\[}; listen=${listen%\]}; fi
@@ -465,26 +465,11 @@ render_server_json() {
     done < <(tr ',' '
 ' <<<"$DOH")
   fi
-  if [ "$TRANSPORT" = nudp ]; then
-    {
-      echo "{"
-      echo "  \"listen\": \"$listen\","
-      echo "  \"key\": \"$KEY\","
-      echo "  \"transport\": \"nudp\","
-      echo "  \"doh\": [$doh],"
-      echo "  \"log_level\": \"$LOG_LEVEL\","
-      echo "  \"max_streams\": $MAX_STREAMS,"
-      echo "  \"window\": $WINDOW,"
-      echo "  \"max_window\": $MAX_WINDOW"
-      echo "}"
-    } | write_file "$CONF/server.json" 640
-    return
-  fi
   {
     echo "{"
     echo "  \"listen\": \"$listen\","
     echo "  \"key\": \"$KEY\","
-    echo "  \"transport\": \"tcp\","
+    echo "  \"security\": \"$SECURITY\","
     echo "  \"doh\": [$doh],"
     echo "  \"log_level\": \"$LOG_LEVEL\","
     echo "  \"max_streams\": $MAX_STREAMS,"
@@ -492,10 +477,20 @@ render_server_json() {
     echo "  \"max_window\": $MAX_WINDOW,"
     echo "  \"send_pack\": $SEND_PACK,"
     echo "  \"send_tail\": $SEND_TAIL,"
-    echo "  \"shape_up\": ${SHAPE_UP:-[]},"
-    echo "  \"tls_cert\": \"$CONF/cert.pem\","
-    echo "  \"tls_key\": \"$CONF/key.pem\"$([ "$ECH" = 1 ] && echo ,)"
-    if [ "$ECH" = 1 ]; then echo "  \"ech_keys\": $ech_json"; fi
+    if [ "$SECURITY" = tls ]; then
+      if [ "$ECH" = 1 ]; then
+        echo "  \"shape_up\": ${SHAPE_UP:-[]},"
+        echo "  \"tls_cert\": \"$CONF/cert.pem\","
+        echo "  \"tls_key\": \"$CONF/key.pem\","
+        echo "  \"ech_keys\": $ech_json"
+      else
+        echo "  \"shape_up\": ${SHAPE_UP:-[]},"
+        echo "  \"tls_cert\": \"$CONF/cert.pem\","
+        echo "  \"tls_key\": \"$CONF/key.pem\""
+      fi
+    else
+      echo "  \"shape_up\": ${SHAPE_UP:-[]}"
+    fi
     echo "}"
   } | write_file "$CONF/server.json" 640
 }
@@ -505,7 +500,7 @@ link_for_host() {
   local h=$1 sni=$SNI name=$NODE_NAME args=()
   local pubport=${PUBLIC_PORT:-$PORT}
   if [ "$(wc -w <<<"${HOSTS//,/ }")" -gt 1 ]; then name="$NODE_NAME $h"; fi
-  if [ "$TRANSPORT" = nudp ]; then
+  if [ "$SECURITY" = enc ]; then
     "$BIN" link -s "$CONF/server.json" -host "$h" -port "$pubport" -name "$name"
     return
   fi
@@ -543,12 +538,13 @@ show_links() {
   cat "$CONF/sub.txt"; echo
   echo
   echo "${C_D}文件：$CONF/links.txt（明文链接）、$CONF/sub.txt（订阅文本）${C_0}"
-  if [ "$TRANSPORT" = nudp ]; then
-    echo "${C_D}NUDP：链接内含 PSK 密钥，请像密码一样保密；更换密钥后旧链接会立刻失效。${C_0}"
+  if [ "$SECURITY" = enc ]; then
+    echo "${C_D}ENC：链接内含统一密钥，请像密码一样保密；更换密钥后旧链接会立刻失效。${C_0}"
+    echo "${C_D}ENC 直接走在 TCP 上，不提供证书 / ECH / 前向保密；高敏感场景请切换到 TLS。${C_0}"
   else
-    echo "${C_D}TCP：自签证书的指纹已写进链接；换地址或换证书后请重新复制链接。${C_0}"
+    echo "${C_D}TLS：自签证书的指纹已写进链接；换地址或换证书后请重新复制链接。${C_0}"
   fi
-  echo "${C_D}云服务器记得在安全组放行 TCP ${PUBLIC_PORT:-$PORT}（NUDP 也只用 TCP，无需放行 UDP）。${C_0}"
+  echo "${C_D}云服务器记得在安全组放行 TCP ${PUBLIC_PORT:-$PORT}（TLS 与 ENC 都只走 TCP，无需放行 UDP）。${C_0}"
   echo
 }
 
@@ -644,9 +640,10 @@ timesync_ok() {
 }
 
 ensure_timesync() {
-  [ "${TRANSPORT:-}" = nudp ] || return 0
+  local force=${1:-0}
+  if [ "$force" != 1 ] && [ "${SECURITY:-tls}" != enc ]; then return 0; fi
   [ "$(uname -s)" = Linux ] || return 0
-  say "NUDP 依赖服务端时钟：正在检查并配置校时服务 ..."
+  say "ENC 依赖服务端时钟：正在检查并配置校时服务 ..."
   if timesync_ok; then
     ok "校时服务已在工作（系统时间已同步）"
     return 0
@@ -674,7 +671,7 @@ ensure_timesync() {
   fi
 
   if [ -z "$svc" ]; then
-    warn "没有可用的校时服务：NUDP 要求服务端时钟误差在约 2 分钟以内，请手动配置 NTP（chrony 或 systemd-timesyncd）"
+    warn "没有可用的校时服务：ENC 要求服务端时钟误差在约 2 分钟以内，请手动配置 NTP（chrony 或 systemd-timesyncd）"
     return 1
   fi
 
@@ -703,14 +700,13 @@ ensure_timesync() {
     ok "校时服务已启用（$svc），首次同步可能要等几秒到几十秒"
     return 0
   fi
-  warn "校时服务（$svc）没有正常运行；NUDP 依赖准确的系统时间，请手动检查，或稍后运行 nakisctl check"
+  warn "校时服务（$svc）没有正常运行；ENC 依赖准确的系统时间，请手动检查，或稍后运行 nakisctl check"
   return 1
 }
 
 do_timesync() {
   if is_installed; then load_settings; fi
-  TRANSPORT=nudp
-  ensure_timesync || true
+  ensure_timesync 1 || true
   if [ "$(uname -s)" = Linux ]; then
     command -v timedatectl >/dev/null 2>&1 && timedatectl status 2>/dev/null | sed -n '1,12p' || true
     command -v chronyc >/dev/null 2>&1 && chronyc -n tracking 2>/dev/null | sed -n '1,8p' || true
@@ -762,16 +758,13 @@ print_next_steps() {
   echo "${C_B}下一步${C_0}"
   echo "  1) 把上面的 nakis:// 链接复制到支持 nakis 链接的客户端（或导入订阅文本）。"
   echo "  2) 管理菜单：$CTL menu    状态：$CTL status    详细配置：$CTL detail    体检：$CTL check"
-  echo "  3) 云服务器请在厂商控制台安全组放行 TCP ${PUBLIC_PORT:-$PORT}（NUDP 也只用 TCP，无需放行 UDP）。"
+  echo "  3) 云服务器请在厂商控制台安全组放行 TCP ${PUBLIC_PORT:-$PORT}（TLS 与 ENC 都只走 TCP，无需放行 UDP）。"
   echo "  4) 客户端连不上时先看日志：$CTL logs；再运行体检：$CTL check。"
-  if [ "$TRANSPORT" = tcp ] && [ "$TLS_MODE" = self ]; then
-    echo "  5) 自签证书指纹在链接里；换服务器地址后请重新运行 nakisctl link 并更新客户端。"
-    echo "  6) 链接包含统一密钥（TCP 认证与 NUDP 共用），请只发给可信的人；密钥文件在 $CONF/paw.key（权限 600）。"
-  elif [ "$TRANSPORT" = nudp ]; then
-    echo "  5) 链接包含统一密钥（TCP 认证与 NUDP 共用），请只发给可信的人；密钥文件在 $CONF/paw.key（权限 600）。"
-    echo "  6) NUDP 依赖服务端时钟（握手容差约 2 分钟），脚本已配置校时；排障可运行：nakisctl timesync / nakisctl check。"
-  else
-    echo "  5) 链接包含统一密钥（TCP 认证与 NUDP 共用），请只发给可信的人；密钥文件在 $CONF/paw.key（权限 600）。"
+  echo "  5) 链接包含统一密钥（TLS 认证与 ENC 共用），请只发给可信的人；密钥文件在 $CONF/paw.key（权限 600）。"
+  if [ "$SECURITY" = enc ]; then
+    echo "  6) ENC 依赖服务端时钟（容差约 2 分钟），脚本已配置校时；排障可运行：nakisctl timesync / nakisctl check。"
+  elif [ "$TLS_MODE" = self ]; then
+    echo "  6) 自签证书指纹在链接里；换服务器地址后请重新运行 nakisctl link 并更新客户端。"
   fi
   echo
 }
@@ -849,7 +842,7 @@ do_key() {
 do_cert() {
   is_installed || die "还没有安装"
   load_settings
-  [ "$TRANSPORT" = tcp ] || die "NUDP 模式不使用证书"
+  [ "$SECURITY" = tls ] || die "ENC 模式不使用证书"
   [ "$TLS_MODE" = self ] || die "只有自签证书模式才需要重新生成（当前模式：$TLS_MODE）"
   FORCE_CERT=1 apply_config; restart_and_report; show_links
 }
@@ -857,7 +850,7 @@ do_cert() {
 do_ech() {
   is_installed || die "还没有安装"
   load_settings
-  [ "$TRANSPORT" = tcp ] || die "NUDP 模式不使用 ECH"
+  [ "$SECURITY" = tls ] || die "ENC 模式不使用 ECH"
   [ "$ECH" = 1 ] || die "还没有启用 ECH，请先运行 nakisctl config"
   FORCE_ECH=1 apply_config; restart_and_report; show_links
 }
@@ -865,35 +858,35 @@ do_ech() {
 do_sync_cert() {
   is_installed || die "还没有安装"
   load_settings
-  [ "$TRANSPORT" = tcp ] || die "NUDP 模式不使用证书"
+  [ "$SECURITY" = tls ] || die "ENC 模式不使用证书"
   [ "$TLS_MODE" = own ] || die "只有「自己的证书」模式需要同步（当前模式：$TLS_MODE）"
   apply_config; restart_and_report
 }
 
-do_transport() {
+do_security() {
   is_installed || die "还没有安装，请先运行：nakisctl install"
   load_settings
   local target=${1:-}
   if [ -z "$target" ]; then
-    interactive || die "请指定：nakisctl transport tcp|nudp"
-    choose TRANSPORT "选择要切换到的传输方式：" \
-      "tcp 标准 TCP + TLS（兼容已有客户端，支持 ECH / SNI）" \
-      "nudp UDP over TCP（PSK 双向认证，ChaCha20-Poly1305，密钥每 2 分钟轮换，基于时间窗口防重放；自动配置校时，无需证书）"
-    target=$TRANSPORT
+    interactive || die "请指定：nakisctl security tls|enc"
+    choose SECURITY "选择安全层：" \
+      "tls TLS 1.3 + 证书指纹（默认，支持 ECH / SNI / 前向保密）" \
+      "enc 统一密钥双向认证 + ChaCha20-Poly1305（无需证书；每 2 分钟密钥轮换，自动配置校时）"
+    target=$SECURITY
   fi
-  validate transport "$target" || die "传输方式只能是 tcp 或 nudp"
-  if [ "$target" = "$TRANSPORT" ]; then
-    say "当前已经是 $target 传输；需要重建链接可运行 nakisctl link"
+  validate security "$target" || die "安全层只能是 tls 或 enc"
+  if [ "$target" = "$SECURITY" ]; then
+    say "当前已经是 $target 安全层；需要重建链接可运行 nakisctl link"
     return 0
   fi
-  TRANSPORT=$target
+  SECURITY=$target
   apply_config
   restart_and_report
   show_links
-  if [ "$target" = nudp ]; then
-    echo "${C_Y}提醒：客户端要使用支持 NUDP 的版本并导入上面新链接；链接里带密钥，请保密。${C_0}"
+  if [ "$target" = enc ]; then
+    echo "${C_Y}提醒：客户端需要支持 ENC 并导入上面的新链接；ENC 直接走 TCP，链接带统一密钥，请保密。${C_0}"
   else
-    echo "${C_Y}提醒：TCP 链接里的证书指纹已更新；旧客户端需要重新导入新链接。${C_0}"
+    echo "${C_Y}提醒：TLS 链接里的证书指纹已更新；请重新导入上面的新链接。${C_0}"
   fi
 }
 
@@ -973,16 +966,16 @@ do_detail() {
   echo "  对外端口：${PUBLIC_PORT:-$PORT}（监听端口 $PORT）"
   echo "  客户端地址：$HOSTS"
   echo "  节点名称：$NODE_NAME"
-  echo "  密钥指纹：$(hash_hex "$KEY" | cut -c1-32)…（统一密钥，TCP 认证与 NUDP 共用）"
+  echo "  密钥指纹：$(hash_hex "$KEY" | cut -c1-32)…（统一密钥，TLS 认证与 ENC 共用）"
   echo
-  echo "${C_B}安全与传输${C_0}"
-  if [ "$TRANSPORT" = nudp ]; then
-    echo "  传输：NUDP（UDP over TCP 承载 + 统一密钥双向认证 + ChaCha20-Poly1305）"
+  echo "${C_B}安全层${C_0}"
+  if [ "$SECURITY" = enc ]; then
+    echo "  安全层：ENC（统一密钥双向认证 + ChaCha20-Poly1305，直接跑在 TCP 上）"
     echo "  完整密钥：不显示；文件在 $CONF/paw.key（权限 $(file_mode "$CONF/paw.key")，$(file_size "$CONF/paw.key") 字节）"
-    echo "  说明：两端必须使用同一个密钥且客户端支持 NUDP；NUDP 仍使用 TCP 端口，不需要放行 UDP。"
-    echo "  说明：NUDP 不提供 TLS / 前向保密，密钥泄露等于流量可被解密；对高敏感场景请使用 TCP + TLS。"
+    echo "  说明：两端必须使用同一个密钥；ENC 不提供 TLS 证书 / ECH / 前向保密，密钥泄露等于流量可被解密；高敏感场景请切换到 TLS。"
+    echo "  说明：ENC 密钥每 2 分钟按时间 epoch 派生轮换，握手与重放按时间窗口校验，需要两端时钟准确；排障可运行 nakisctl timesync。"
   else
-    echo "  传输：TCP / TLS 1.3，加密模式：$TLS_MODE"
+    echo "  安全层：TLS 1.3，证书模式：$TLS_MODE"
     echo "  完整密钥：不显示；文件在 $CONF/paw.key（权限 $(file_mode "$CONF/paw.key")，$(file_size "$CONF/paw.key") 字节）"
     if [ -r "$CONF/cert.pem" ] && command -v openssl >/dev/null 2>&1; then
       echo "  证书主体：$(cert_field -subject | sed 's/^subject=//')"
@@ -1017,11 +1010,10 @@ do_detail() {
   fi
   echo
   echo "${C_B}协议与性能参数${C_0}"
-  echo "  transport=$TRANSPORT  max_streams=$MAX_STREAMS  window=$WINDOW  max_window=$MAX_WINDOW"
-  if [ "$TRANSPORT" != nudp ]; then
-    echo "  send_pack=$SEND_PACK  send_tail=$SEND_TAIL  shape_up=${SHAPE_UP:-[]}"
-  else
-    echo "  NUDP：每方向严格递增 seq + ChaCha20-Poly1305，密钥每 2 分钟按时间派生轮换；握手按时间窗口（容差 1 个 epoch）防重放，随机填充隐藏包长度；接收窗口 / 流复用的 window 等参数同上"
+  echo "  security=$SECURITY  max_streams=$MAX_STREAMS  window=$WINDOW  max_window=$MAX_WINDOW"
+  echo "  send_pack=$SEND_PACK  send_tail=$SEND_TAIL  shape_up=${SHAPE_UP:-[]}"
+  if [ "$SECURITY" = enc ]; then
+    echo "  ENC：每方向严格递增 seq + ChaCha20-Poly1305，密钥每 2 分钟按时间 epoch 派生轮换；握手 / 重放按时间窗口校验，随机填充隐藏包长度；TLS 与 ENC 共用这里的窗口与复用参数"
   fi
   echo "  日志级别：$LOG_LEVEL"
   local cc avail
@@ -1100,15 +1092,15 @@ do_check() {
     warn "密钥文件不存在：$CONF/paw.key"
     notes=$((notes + 1))
   fi
-  if [ "$TRANSPORT" = nudp ]; then
+  if [ "$SECURITY" = enc ]; then
     if timesync_ok; then
-      ok "校时：系统时间已同步（NUDP 依赖服务端时钟）"
+      ok "校时：系统时间已同步（ENC 依赖服务端时钟）"
     else
-      warn "校时：没有检测到已同步的校时服务；NUDP 要求服务端时钟误差在约 2 分钟以内"
+      warn "校时：没有检测到已同步的校时服务；ENC 要求服务端时钟误差在约 2 分钟以内"
       echo "  可运行：nakisctl timesync（或手动配置 chrony / systemd-timesyncd）"
       notes=$((notes + 1))
     fi
-    echo "  提示：NUDP 是 UDP over TCP；防火墙 / 云安全组只需要放行 TCP ${PUBLIC_PORT:-$PORT}"
+    echo "  提示：ENC 直接跑在 TCP 上；防火墙 / 云安全组只需要放行 TCP ${PUBLIC_PORT:-$PORT}"
   else
     if [ -r "$CONF/cert.pem" ] && [ -r "$CONF/key.pem" ]; then
       ok "TLS：证书和私钥存在且可读（模式：$TLS_MODE）"
@@ -1187,7 +1179,7 @@ do_check() {
     fi
     [ "$fw" = 1 ] || say "本机防火墙：没有检测到已启用的 ufw / firewalld"
   fi
-  echo "  云服务器还必须到厂商控制台安全组放行 TCP ${PUBLIC_PORT:-$PORT}（NUDP 也是 TCP）"
+  echo "  云服务器还必须到厂商控制台安全组放行 TCP ${PUBLIC_PORT:-$PORT}（TLS 与 ENC 都只走 TCP）"
 
   local cc avail
   cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
@@ -1256,10 +1248,10 @@ do_status() {
   if server_alive; then ok "服务运行中${pid:+（PID $pid）}"; else warn "服务没有运行（运行 nakisctl start，查看日志：nakisctl logs）"; fi
   echo "  程序版本：$("$BIN" version 2>/dev/null)"
   echo "  监听：$BIND:$PORT（本机 $(listening && echo 正在监听 || echo 未监听)）  对外端口：${PUBLIC_PORT:-$PORT}"
-  if [ "$TRANSPORT" = nudp ]; then
-    echo "  传输：NUDP（统一密钥双向认证 + ChaCha20-Poly1305；UDP over TCP，防火墙只需 TCP）"
+  if [ "$SECURITY" = enc ]; then
+    echo "  安全层：ENC（统一密钥双向认证 + ChaCha20-Poly1305；直接走 TCP，防火墙只需 TCP）"
   else
-    echo "  传输：TCP / TLS 1.3  加密模式：$TLS_MODE  ECH：$([ "$ECH" = 1 ] && echo "开（$ECH_PUBLIC）" || echo 关)"
+    echo "  安全层：TLS 1.3  证书模式：$TLS_MODE  ECH：$([ "$ECH" = 1 ] && echo "开（$ECH_PUBLIC）" || echo 关)"
     [ "$TLS_MODE" = self ] && echo "  证书指纹：$(first_link_pin 2>/dev/null || true)"
   fi
   echo "  密钥指纹：$(hash_hex "$KEY" | cut -c1-16)…  密钥文件：$CONF/paw.key（权限 $(file_mode "$CONF/paw.key")）"
@@ -1317,16 +1309,16 @@ menu_security() {
   local p
   while :; do
     echo
-    echo "${C_B}安全与传输${C_0}"
-    echo "  1) 切换传输方式（TCP / NUDP）"
+    echo "${C_B}安全层${C_0}"
+    echo "  1) 切换安全层（TLS / ENC）"
     echo "  2) 重新生成统一密钥（所有旧链接失效）"
-    echo "  3) 重新生成自签证书"
-    echo "  4) 重新生成 ECH 密钥"
-    echo "  5) 同步自有证书（续期后）"
+    echo "  3) 重新生成自签证书（仅 TLS）"
+    echo "  4) 重新生成 ECH 密钥（仅 TLS）"
+    echo "  5) 同步自有证书（仅 TLS，续期后）"
     echo "  0) 返回"
     read -r -p "请选择: " p </dev/tty || return 0
     case "$p" in
-      1) do_transport; pause ;;
+      1) do_security; pause ;;
       2) yesno "重新生成后所有旧链接立刻失效，继续吗？" n && do_key; pause ;;
       3) yesno "重新生成后旧链接里的证书指纹失效，继续吗？" n && do_cert; pause ;;
       4) yesno "重新生成后旧链接里的 ECH 配置失效，继续吗？" n && do_ech; pause ;;
@@ -1378,11 +1370,11 @@ menu() {
   is_installed && load_settings
   while :; do
     echo
-    echo "${C_B}nakis 服务端管理${C_0}${C_D}（$(is_installed && echo "已安装 · 传输 ${TRANSPORT:-?}" || echo 未安装)）${C_0}"
+    echo "${C_B}nakis 服务端管理${C_0}${C_D}（$(is_installed && echo "已安装 · 安全层 ${SECURITY:-?}" || echo 未安装)）${C_0}"
     echo "  1) 分享链接与订阅       2) 详细配置（安全 / 参数 / 文件）"
     echo "  3) 体检                 4) 修改配置"
     echo "  5) 服务管理（启动 / 停止 / 状态 / 日志）"
-    echo "  6) 安全与传输（切换 TCP/NUDP、换密钥、换证）"
+    echo "  6) 安全层（切换 TLS/ENC、换密钥、换证）"
     echo "  7) 客户端工具（解析链接、订阅节点）"
     echo "  8) 更新到最新版         9) 放行防火墙端口"
     echo " 10) 系统调优（Swap+BBR） 11) 卸载        0) 退出"
@@ -1418,15 +1410,15 @@ nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// �
   install      安装 / 重装：拉源码、编译、向导配置、启动服务
   config       重新配置（每一项都显示当前值，回车保持不变；高级项可选）
   link|links|sub  显示分享链接与订阅文本（nakis://… 与 base64）
-  detail       查看完整细节：传输、安全、证书 / 密钥指纹、性能参数、文件与端口
-  status       状态摘要（服务、版本、传输、地址、最近日志）
+  detail       查看完整细节：安全层、证书 / 密钥指纹、性能参数、文件与端口
+  status       状态摘要（服务、版本、安全层、地址、最近日志）
   check        完整体检：配置校验、服务、端口、证书 / 密钥、防火墙、BBR、资源
   firewall     尝试在 ufw / firewalld 放行当前 TCP 端口
-  transport [tcp|nudp]  切换传输方式（不改地址等其它设置；切换后自动重建链接）
+  security [tls|enc]    切换安全层（不改地址等其它设置；切换后自动重建链接）
   decode <LINK> [FILE]  把 nakis:// 链接解析成 client.json（FILE 可保存）
   nodes <FILE|URL> [-n N]  查看订阅节点；-n N 输出第 N 个节点的 client.json
-  key          重新生成统一密钥（TCP 认证与 NUDP 共用；旧链接立刻失效）
-  timesync     检查并配置系统校时服务（NUDP 依赖服务端时钟；搭建 NUDP 时会自动调用）
+  key          重新生成统一密钥（TLS 认证与 ENC 共用；旧链接立刻失效）
+  timesync     检查并配置系统校时服务（ENC 依赖服务端时钟；搭建或切换到 ENC 时会自动调用）
   start | stop | restart | status
   logs [-f]    查看日志，-f 持续跟随
   update       拉最新源码并重新编译，保留全部配置
@@ -1442,15 +1434,15 @@ nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// �
   NAKIS_PORT=8443          监听端口            NAKIS_PUBLIC_PORT=443  对外端口（端口转发时才需要）
   NAKIS_BIND=0.0.0.0       监听地址            NAKIS_KEY=<base64>     统一密钥（32 字节 base64；不给就随机生成）
   NAKIS_NODE_NAME=nakis    客户端里显示的节点名
-  NAKIS_TRANSPORT=tcp|nudp  传输方式（默认 tcp；nudp = UDP over TCP，搭建时会自动配置校时服务）
-  NAKIS_TLS_MODE=self|own   TCP 加密方式      NAKIS_CERT_SRC=<证书> NAKIS_KEY_SRC=<私钥>
-  NAKIS_SNI=<名字>         链接里的 sni         NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>
+  NAKIS_SECURITY=tls|enc   安全层（默认 tls；enc = 统一密钥双向认证 + ChaCha20-Poly1305，会配置校时服务）
+  NAKIS_TLS_MODE=self|own  TLS 证书方式（仅 tls）  NAKIS_CERT_SRC=<证书> NAKIS_KEY_SRC=<私钥>
+  NAKIS_SNI=<名字>         链接里的 sni（仅 tls）  NAKIS_ECH=0|1  NAKIS_ECH_PUBLIC=<外层 SNI>（仅 tls）
   NAKIS_DOH=<https://...>  逗号分隔的自定义 DoH（服务端解析目标域名用；空=内置）
   NAKIS_LOG_LEVEL=debug|info|warn|error
   NAKIS_MAX_STREAMS=1024   每 carrier 最大并发流
   NAKIS_WINDOW=262144      单流初始窗口          NAKIS_MAX_WINDOW=8388608  单流窗口上限
-  NAKIS_SEND_PACK=32768    聚包批次上限（仅 TCP） NAKIS_SEND_TAIL=512      尾包阈值（仅 TCP）
-  NAKIS_SHAPE_UP='[[120,300],[600,1200]]'  上行整形范围 JSON（仅 TCP，最多 8 组）
+  NAKIS_SEND_PACK=32768    聚包批次上限          NAKIS_SEND_TAIL=512      尾包阈值
+  NAKIS_SHAPE_UP='[[120,300],[600,1200]]'  上行整形范围 JSON（最多 8 组）
 其他：
   NAKIS_YES=1          不提问，全部用环境变量 / 当前值 / 默认值
   NAKIS_ADVANCED=1     交互时直接进入高级参数（否则先问你是否要调高级项）
@@ -1470,7 +1462,7 @@ main() {
     link|links|sub) show_links ;;
     detail)    do_detail ;;
     firewall)  do_firewall ;;
-    transport) do_transport "${1:-}" ;;
+    security)  do_security "${1:-}" ;;
     key)       do_key ;;
     decode)    do_decode "${1:-}" "${2:-}" ;;
     nodes)     do_nodes "$@" ;;
@@ -1701,7 +1693,7 @@ restart_and_report() {
 
 validate_settings() {
   local k val
-  for k in HOSTS PORT BIND KEY NODE_NAME TRANSPORT ECH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL; do
+  for k in HOSTS PORT BIND KEY NODE_NAME SECURITY ECH LOG_LEVEL MAX_STREAMS WINDOW MAX_WINDOW SEND_PACK SEND_TAIL; do
     val=${!k}
     validate "$(kind_of "$k")" "$val" || die "设置不合法：$k=$val"
   done
@@ -1712,20 +1704,18 @@ validate_settings() {
   if [ -n "$DOH" ]; then
     validate doh "$DOH" || die "设置不合法：DOH 必须是逗号分隔的 https:// URL"
   fi
-  if [ "$ECH" = 1 ]; then
-    validate host "$ECH_PUBLIC" || die "设置不合法：ECH_PUBLIC=$ECH_PUBLIC"
-  fi
-  if [ -n "$SNI" ]; then validate host "$SNI" || die "设置不合法：SNI=$SNI"; fi
-  if [ "$TRANSPORT" = tcp ]; then
+  validate shape "$SHAPE_UP" || die "设置不合法：SHAPE_UP 格式错误（最多 8 组 [最小,最大]，范围 1..16382，例如 [[120,300]]）"
+  [ "$SEND_TAIL" -le $((SEND_PACK - 1)) ] || die "设置不合法：SEND_TAIL 必须 <= SEND_PACK-1"
+  if [ "$SECURITY" = tls ]; then
     validate tls "$TLS_MODE" || die "设置不合法：TLS_MODE=$TLS_MODE"
-    validate shape "$SHAPE_UP" || die "设置不合法：SHAPE_UP 格式错误（最多 8 组 [最小,最大]，范围 1..16382，例如 [[120,300]]）"
-    [ "$SEND_TAIL" -le $((SEND_PACK - 1)) ] || die "设置不合法：SEND_TAIL 必须 <= SEND_PACK-1"
+    if [ "$ECH" = 1 ]; then
+      validate host "$ECH_PUBLIC" || die "设置不合法：ECH_PUBLIC=$ECH_PUBLIC"
+    fi
+    if [ -n "$SNI" ]; then validate host "$SNI" || die "设置不合法：SNI=$SNI"; fi
     if [ "$TLS_MODE" = own ]; then
       validate file "$CERT_SRC" || die "证书文件读不了：${CERT_SRC:-（空）}"
       validate file "$KEY_SRC" || die "私钥文件读不了：${KEY_SRC:-（空）}"
     fi
-  else
-    :
   fi
 }
 
@@ -1737,10 +1727,8 @@ apply_config() {
   if ! printf '%s\n' "$KEY" | write_file "$CONF/paw.key" 600; then
     die "写入密钥文件失败：$CONF/paw.key"
   fi
-  rm -f "$CONF/nudp.key" 2>/dev/null || true
-  if [ "$TRANSPORT" = nudp ]; then
-    ok "统一密钥已就绪（$CONF/paw.key，权限 600）"
-  else
+  ok "统一密钥已就绪（$CONF/paw.key，权限 600）"
+  if [ "$SECURITY" = tls ]; then
     case "$TLS_MODE" in
       self)
         if [ ! -f "$CONF/cert.pem" ] || [ "${FORCE_CERT:-0}" = 1 ] || [ "$(cat "$CONF/cert.hosts" 2>/dev/null)" != "$HOSTS" ] || [ -f "$CONF/.own" ]; then
@@ -1761,7 +1749,7 @@ apply_config() {
     warn "配置文件已写入，但生成链接没通过校验：$lerr"
     warn "请用 nakisctl check 或 nakisctl link 查看详情"
   fi
-  if [ "$TRANSPORT" = nudp ]; then
+  if [ "$SECURITY" = enc ]; then
     ensure_timesync || true
   fi
 }
@@ -1796,11 +1784,11 @@ wizard() {
   prompt PORT "监听端口"
   prompt NODE_NAME "节点名称（客户端里显示）"
 
-  choose TRANSPORT "传输方式：" \
-    "tcp 标准 TCP + TLS（默认）" \
-    "nudp UDP over TCP（统一密钥双向认证，无需证书；仍是 TCP 端口）"
+  choose SECURITY "安全层：" \
+    "tls TLS 1.3 + 证书指纹（默认，支持 SNI / ECH / 前向保密）" \
+    "enc 统一密钥双向认证 + ChaCha20-Poly1305（无需证书，直接走 TCP；自动配置校时）"
   if [ -z "$KEY" ]; then KEY=$(new_key); fi
-  prompt KEY "统一密钥（TCP 认证与 NUDP 共用；回车保持，粘贴自己的，输入 - 重新生成）" opt
+  prompt KEY "统一密钥（TLS 认证与 ENC 共用；回车保持，粘贴自己的，输入 - 重新生成）" opt
   if [ -z "$KEY" ]; then KEY=$(new_key); fi
 
   if interactive && [ "$ADVANCED" != 1 ]; then
@@ -1812,8 +1800,8 @@ wizard() {
     echo "${C_B}—— 高级参数 ——${C_0}${C_D}（直接回车保留当前值）${C_0}"
   fi
 
-  if [ "$TRANSPORT" != nudp ]; then
-    wiz_choose TLS_MODE "传输加密方式：" \
+  if [ "$SECURITY" = tls ]; then
+    wiz_choose TLS_MODE "TLS 证书方式：" \
       "self 自签证书（推荐，链接里自带证书指纹，无需域名）" \
       "own 使用你自己的证书（域名 + 受信任证书，如 Let's Encrypt）"
     if [ "$TLS_MODE" = own ]; then
@@ -1834,11 +1822,9 @@ wizard() {
   wiz_field MAX_STREAMS "每条 carrier 最大并发流数（1-8192）"
   wiz_field WINDOW "单流初始窗口字节数（16384-268435456）"
   wiz_field MAX_WINDOW "单流最大窗口字节数（必须 >= window，<=268435456）"
-  if [ "$TRANSPORT" != nudp ]; then
-    wiz_field SEND_PACK "聚包批次上限字节数（1024-65535）"
-    wiz_field SEND_TAIL "尾包合并阈值（0..send_pack-1）"
-    wiz_field SHAPE_UP "前 8 包长度范围 JSON（如 [[120,300],[600,1200]]；留空 = []）" opt
-  fi
+  wiz_field SEND_PACK "聚包批次上限字节数（1024-65535）"
+  wiz_field SEND_TAIL "尾包合并阈值（0..send_pack-1）"
+  wiz_field SHAPE_UP "前 8 包长度范围 JSON（如 [[120,300],[600,1200]]；留空 = []）" opt
 
   if [ "$MAX_WINDOW" -lt "$WINDOW" ]; then
     if [ "$ADVANCED" = 1 ] && interactive && ! env_set MAX_WINDOW && ! env_set WINDOW; then
@@ -1847,7 +1833,7 @@ wizard() {
     fi
     [ "$MAX_WINDOW" -ge "$WINDOW" ] || die "设置不合法：MAX_WINDOW 必须 >= WINDOW"
   fi
-  if [ "$TRANSPORT" != nudp ] && [ "$SEND_TAIL" -gt $((SEND_PACK - 1)) ]; then
+  if [ "$SEND_TAIL" -gt $((SEND_PACK - 1)) ]; then
     if [ "$ADVANCED" = 1 ] && interactive && ! env_set SEND_TAIL && ! env_set SEND_PACK; then
       warn "SEND_TAIL 不能大于 SEND_PACK-1"
       prompt SEND_TAIL "重新填写尾包阈值（0..$((SEND_PACK - 1))）"
