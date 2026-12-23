@@ -1271,6 +1271,17 @@ do_uninstall() {
     rm -f "$UNIT_FILE"; systemctl daemon-reload >/dev/null 2>&1
   fi
   rm -f /etc/sysctl.d/99-nakis.conf /etc/sysctl.d/99-nakis-tune.conf 2>/dev/null
+  local swap_line='/swap swap swap defaults,pri=100 0 0' fstab_tmp=/etc/fstab.nakis.tmp
+  if [ "$LAYOUT" = system ] && [ -f /etc/fstab ] && grep -Fqx "$swap_line" /etc/fstab; then
+    if command -v swapon >/dev/null 2>&1 && swapon --show 2>/dev/null | grep -q '^/swap '; then
+      swapoff /swap >/dev/null 2>&1 || true
+    fi
+    rm -f /swap
+    grep -Fvx "$swap_line" /etc/fstab > "$fstab_tmp" && mv "$fstab_tmp" /etc/fstab
+  fi
+  if [ "$LAYOUT" = system ] && command -v sysctl >/dev/null 2>&1; then
+    sysctl --system >/dev/null 2>&1 || true
+  fi
   rm -rf "$CONF" "$STATE"
   [ "$LAYOUT" = user ] && [ -n "$BASE" ] && rm -rf "$SRC"
   rm -f "$BIN" "$CTL"
@@ -1426,7 +1437,7 @@ nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// �
   ech          重新生成 ECH 密钥
   sync-cert    把你自己的证书重新复制进来（续期之后用）
   tune         手动执行系统调优（2G Swap + BBR 参数）
-  uninstall [-y]  卸载（-y 不再确认）
+  uninstall [-y]  卸载服务、配置与安装时创建的 Swap（-y 不再确认）
   menu         打开管理菜单
 
 无人值守：任何设置项都可以用 NAKIS_<名字> 环境变量给出，环境变量优先且不再询问：
