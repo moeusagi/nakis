@@ -45,10 +45,6 @@ func (p *Pacer) Report(s Whiff) {
 	p.ctrl.report(s)
 }
 
-func (p *Pacer) Flush(bytes int, took time.Duration, queued int) {
-	p.Report(Whiff{Bytes: bytes, Took: took, Queued: queued, Success: true})
-}
-
 func (p *Pacer) Tally() Tally {
 	s := p.ctrl.snapshot()
 	return Tally{
@@ -59,8 +55,6 @@ func (p *Pacer) Tally() Tally {
 	}
 }
 
-func (p *Pacer) Mood() Mood { return p.ctrl.snapshot().mode }
-
 func (p *Pacer) Window() int { return p.ctrl.snapshot().window }
 
 func (p *Pacer) Chunks(n int) []int {
@@ -68,7 +62,7 @@ func (p *Pacer) Chunks(n int) []int {
 		return nil
 	}
 	p.ctrl.mu.Lock()
-	shape := append([]Range(nil), p.ctrl.shape...)
+	shape := p.ctrl.opt.Shape
 	p.ctrl.mu.Unlock()
 	if len(shape) == 0 {
 		return []int{n}
@@ -82,15 +76,11 @@ func (p *Pacer) Chunks(n int) []int {
 			if n <= 0 || len(out) >= maxShapeChunks {
 				break
 			}
-			if r.Min < 1 {
-				r.Min = 1
-			}
-			if r.Max < r.Min {
-				r.Max = r.Min
-			}
-			want := r.Min
-			if r.Max > r.Min {
-				want = r.Min + randIntN(r.Max-r.Min+1)
+			lo := max(r.Min, 1)
+			hi := max(r.Max, lo)
+			want := lo
+			if hi > lo {
+				want += rand.IntN(hi - lo + 1)
 			}
 			if want > n {
 				want = n
@@ -107,19 +97,9 @@ func (p *Pacer) Chunks(n int) []int {
 		}
 	}
 	for n > 0 {
-		w := tailChunk
-		if w > n {
-			w = n
-		}
+		w := min(tailChunk, n)
 		out = append(out, w)
 		n -= w
 	}
 	return out
-}
-
-func randIntN(n int) int {
-	if n <= 1 {
-		return 0
-	}
-	return rand.IntN(n)
 }

@@ -27,28 +27,21 @@ type snapshot struct {
 }
 
 type brain struct {
-	opt      Tune
-	mu       sync.Mutex
-	batch    int
-	frame    int
-	delay    time.Duration
-	window   int
-	mode     Mood
-	rtt      time.Duration
-	rttMin   time.Duration
-	rttVar   time.Duration
-	queue    time.Duration
-	stall    float64
-	goodput  float64
-	smallPct float64
-	shape    []Range
-	pack     int
-	tail     int
-	lull     time.Duration
-	stats    snapshot
-	history  *ring[Whiff]
-	auto     *autotune.Tuner
-	dec      autotune.Verdict
+	opt     Tune
+	mu      sync.Mutex
+	batch   int
+	frame   int
+	delay   time.Duration
+	window  int
+	mode    Mood
+	rtt     time.Duration
+	rttMin  time.Duration
+	rttVar  time.Duration
+	queue   time.Duration
+	stall   float64
+	goodput float64
+	stats   snapshot
+	auto    *autotune.Tuner
 }
 
 func newBrain(o Tune) *brain {
@@ -58,9 +51,7 @@ func newBrain(o Tune) *brain {
 	if o.CeilBatch < o.FloorBatch {
 		o.CeilBatch = HomeTune().CeilBatch
 	}
-	if o.StartBatch < o.FloorBatch || o.StartBatch > o.CeilBatch {
-		o.StartBatch = clampInt(o.StartBatch, o.FloorBatch, o.CeilBatch)
-	}
+	o.StartBatch = clampInt(o.StartBatch, o.FloorBatch, o.CeilBatch)
 	if o.MinFrame <= 0 {
 		o.MinFrame = 2 << 10
 	}
@@ -73,12 +64,6 @@ func newBrain(o Tune) *brain {
 	if o.MaxDelay < o.MinDelay {
 		o.MaxDelay = 2 * time.Millisecond
 	}
-	if o.History < 4 {
-		o.History = 32
-	}
-	if o.Hold < 1 {
-		o.Hold = 4
-	}
 	bounds := autotune.LimitsFor(o.Pack, o.Window, o.MaxWindow, o.MaxStreams)
 	auto := o.Tuner
 	if auto == nil {
@@ -90,25 +75,13 @@ func newBrain(o Tune) *brain {
 	}
 	initFrame := clampInt((o.MinFrame+o.MaxFrame)/2, o.MinFrame, o.MaxFrame)
 	return &brain{
-		opt:     o,
-		batch:   o.StartBatch,
-		frame:   initFrame,
-		delay:   o.MinDelay * 2,
-		window:  win,
-		mode:    MoodCalm,
-		history: newRing[Whiff](o.History),
-		auto:    auto,
-		dec: autotune.Verdict{
-			Batch:  o.StartBatch,
-			Frame:  initFrame,
-			Delay:  o.MinDelay * 2,
-			Window: win,
-			State:  autotune.Warmup,
-		},
-		shape: o.Shape,
-		pack:  o.Pack,
-		tail:  o.Tail,
-		lull:  o.Lull,
+		opt:    o,
+		batch:  o.StartBatch,
+		frame:  initFrame,
+		delay:  o.MinDelay * 2,
+		window: win,
+		mode:   MoodCalm,
+		auto:   auto,
 	}
 }
 
@@ -131,8 +104,7 @@ func (c *brain) plan(in Ask) Idea {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if in.RTT > 0 {
-		d := int64(in.RTT)
-		c.rtt = time.Duration(ewma(int64(c.rtt), d, 8))
+		c.rtt = durationEWMA(c.rtt, in.RTT, 8)
 		if c.rttMin == 0 || in.RTT < c.rttMin {
 			c.rttMin = in.RTT
 		}
@@ -161,17 +133,21 @@ func (c *brain) plan(in Ask) Idea {
 	if !interactive && in.Queued >= 4096 {
 		p.Delay = c.delayFor(in)
 	}
-	if in.Gap >= c.lull && c.lull > 0 {
+	if in.Gap >= c.opt.Lull && c.opt.Lull > 0 {
 		p.Delay = 0
 	}
-	if c.pack > 0 && p.Batch > c.pack {
-		p.Batch = c.pack
+	maxBatch := c.opt.CeilBatch
+	if c.opt.Pack > 0 && c.opt.Pack < maxBatch {
+		maxBatch = c.opt.Pack
 	}
-	if c.tail > 0 && in.Queued < p.Batch+c.tail {
-		p.Batch = max(in.Queued, 2048)
+	minBatch := min(2048, maxBatch)
+	p.Batch = min(p.Batch, maxBatch)
+	limit := p.Batch
+	if c.opt.Tail > 0 {
+		limit += c.opt.Tail
 	}
-	if in.Queued < p.Batch {
-		p.Batch = clampInt(in.Queued, 2048, p.Batch)
+	if in.Queued < limit {
+		p.Batch = max(in.Queued, minBatch)
 	}
 	if interactive {
 		p.Frame = min(p.Frame, 4<<10)
@@ -180,11 +156,11 @@ func (c *brain) plan(in Ask) Idea {
 		p.Frame = clampInt(want, c.opt.MinFrame, c.frame)
 	}
 	p.Frame = clampInt(p.Frame, c.opt.MinFrame, c.opt.MaxFrame)
-	if p.Batch > c.opt.CeilBatch {
-		p.Batch = c.opt.CeilBatch
+	if p.Batch > maxBatch {
+		p.Batch = maxBatch
 	}
-	if p.Batch < 2048 {
-		p.Batch = 2048
+	if p.Batch < minBatch {
+		p.Batch = minBatch
 	}
 	return p
 }
@@ -202,9 +178,6 @@ func (c *brain) observeQueue(in Ask) {
 }
 
 func (c *brain) delayFor(in Ask) time.Duration {
-	if in.Urgent > 0 {
-		return 0
-	}
 	base := c.delay
 	if base <= 0 {
 		base = c.opt.MinDelay
@@ -237,7 +210,6 @@ func (c *brain) report(s Whiff) {
 	if s.RTT == 0 {
 		s.RTT = c.rtt
 	}
-	c.history.push(s)
 	if s.Success && s.Bytes > 0 && s.Took > 0 {
 		bp := float64(s.Bytes) / s.Took.Seconds()
 		c.goodput = ewmaFloat(c.goodput, bp, 8)
@@ -258,9 +230,6 @@ func (c *brain) report(s Whiff) {
 	c.stall = ewmaFloat(c.stall, st, 8)
 	if s.Bytes <= 1200 {
 		c.stats.small++
-		c.smallPct = ewmaFloat(c.smallPct, 1, 16)
-	} else {
-		c.smallPct = ewmaFloat(c.smallPct, 0, 16)
 	}
 	if !s.Success || st > 0 {
 		c.stats.stalls++
@@ -276,7 +245,6 @@ func (c *brain) report(s Whiff) {
 		RTT: s.RTT, QueueBytes: s.Queued, Streams: s.Streams, Small: s.Small, Urgent: s.Urgent,
 		Bytes: s.Bytes, Took: s.Took, Success: s.Success, Now: s.At,
 	})
-	c.dec = dec
 	c.batch = clampInt(dec.Batch, c.opt.FloorBatch, c.opt.CeilBatch)
 	c.frame = clampInt(dec.Frame, c.opt.MinFrame, c.opt.MaxFrame)
 	if dec.Delay > 0 {
@@ -294,16 +262,6 @@ func (c *brain) report(s Whiff) {
 		c.window = clampInt(dec.Window, lo, hi)
 	}
 	c.mode = modeForState(dec.State)
-	c.stats.batch = c.batch
-	c.stats.frame = c.frame
-	c.stats.delay = c.delay
-	c.stats.mode = c.mode
-	c.stats.rtt = c.rtt
-	c.stats.rttMin = c.rttMin
-	c.stats.rttVar = c.rttVar
-	c.stats.queue = c.queue
-	c.stats.goodput = c.goodput
-	c.stats.window = c.window
 }
 
 func ewmaFloat(old, cur float64, shift int) float64 {
@@ -321,6 +279,7 @@ func (c *brain) snapshot() snapshot {
 	s.batch = c.batch
 	s.frame = c.frame
 	s.delay = c.delay
+	s.window = c.window
 	s.rtt = c.rtt
 	s.rttMin = c.rttMin
 	s.rttVar = c.rttVar

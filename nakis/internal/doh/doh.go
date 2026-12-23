@@ -21,7 +21,7 @@ import (
 	"github.com/n-yarvex/nakis/internal/race"
 )
 
-var Homes = []string{
+var homes = []string{
 	"https://223.5.5.5/dns-query",
 	"https://1.12.12.12/dns-query",
 	"https://1.1.1.1/dns-query",
@@ -31,7 +31,6 @@ var Homes = []string{
 const (
 	queryStagger = 400 * time.Millisecond
 	queryTimeout = 5 * time.Second
-	dialStagger  = 250 * time.Millisecond
 	minTTL       = time.Minute
 	maxTTL       = time.Hour
 	failTTL      = 5 * time.Second
@@ -67,7 +66,7 @@ func OpenSoft(servers []string) *Cloud {
 
 func newCloud(servers []string, fallback bool) *Cloud {
 	if len(servers) == 0 {
-		servers = Homes
+		servers = homes
 	}
 	t := &http.Transport{ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 1, IdleConnTimeout: 2 * time.Minute, TLSHandshakeTimeout: queryTimeout}
 	return &Cloud{servers: servers, fallback: fallback, hc: &http.Client{Transport: t, Timeout: queryTimeout}, cache: make(map[string]*crumb)}
@@ -101,15 +100,6 @@ func (r *Cloud) Lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-}
-
-func (r *Cloud) Flush() {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	clear(r.cache)
-	r.mu.Unlock()
 }
 
 func shut(c chan struct{}) bool {
@@ -355,21 +345,4 @@ func (r *Cloud) askType(ctx context.Context, s int, host string, qt dnsmessage.T
 		ttl = min(ttl, time.Duration(rh.TTL)*time.Second)
 	}
 	return ips, ttl, "", nil
-}
-
-const Nap = 5 * time.Minute
-
-func (r *Cloud) Dial(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := r.Lookup(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	d := net.Dialer{KeepAlive: Nap, Timeout: 10 * time.Second}
-	return race.First(ctx, len(ips), dialStagger, func(ctx context.Context, i int) (net.Conn, error) {
-		return d.DialContext(ctx, network, net.JoinHostPort(ips[i].String(), port))
-	}, func(c net.Conn) { c.Close() })
 }

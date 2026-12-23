@@ -53,12 +53,3 @@ func (c *ReplayCache) Check(session [sessionSize]byte, now time.Time) bool {
 	c.seen[session] = now
 	return true
 }
-
-func (c *ReplayCache) len() int {
-	if c == nil {
-		return 0
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.seen)
-}

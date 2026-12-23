@@ -44,8 +44,6 @@ type Sample struct {
 	RTT        time.Duration
 	QueueBytes int
 	Streams    int
-	Carriers   int
-	Idle       int
 	Urgent     int
 	Small      int
 	Bytes      int
@@ -55,19 +53,16 @@ type Sample struct {
 }
 
 type Notes struct {
-	RTT        time.Duration
-	RTTShort   time.Duration
-	RTTVar     time.Duration
-	RTTMin     time.Duration
-	Queue      time.Duration
-	Goodput    float64
-	Stall      float64
-	Small      float64
-	Timeout    float64
-	Failures   int
-	Successes  int
-	LastNeeded bool
-	At         time.Time
+	RTT      time.Duration
+	RTTShort time.Duration
+	RTTVar   time.Duration
+	RTTMin   time.Duration
+	Queue    time.Duration
+	Goodput  float64
+	Stall    float64
+	Small    float64
+	Timeout  float64
+	Failures int
 }
 
 type Limits struct {
@@ -83,15 +78,11 @@ type Limits struct {
 }
 
 type Verdict struct {
-	Batch      int
-	Frame      int
-	Delay      time.Duration
-	Window     int
-	State      State
-	Reason     string
-	Confidence float64
-	Hold       time.Duration
-	Probe      bool
+	Batch  int
+	Frame  int
+	Delay  time.Duration
+	Window int
+	State  State
 }
 
 func HomeLimits() Limits {
@@ -112,9 +103,6 @@ func LimitsFor(pack, window, maxWindow, maxStreams int) Limits {
 	if floor < 1024 {
 		floor = 1024
 	}
-	if floor > pack {
-		floor = pack
-	}
 	frameMax := pack / 2
 	if frameMax < 1024 {
 		frameMax = 1024
@@ -128,9 +116,6 @@ func LimitsFor(pack, window, maxWindow, maxStreams int) Limits {
 	}
 	if frameMin > 2048 {
 		frameMin = 2048
-	}
-	if frameMin > frameMax {
-		frameMin = frameMax
 	}
 	if window <= 0 {
 		window = 256 << 10

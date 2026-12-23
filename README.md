@@ -83,7 +83,7 @@ nakis key -out paw.key
   "key": "<32-byte-base64-key>",
   "security": "tls",
   "sni": "example.com",
-  "tls_pins": ["<self-signed-cert-sha256>"]
+  "tls_pins": ["<spki-sha256>"]
 }
 ```
 
@@ -98,12 +98,12 @@ nakis key -out paw.key
 }
 ```
 
-`security` 默认 `tls`，只能填 `tls` 或 `enc`。TLS 模式下还可用 `sni`、`tls_pins`、`ech` 等 TLS 字段；ENC 模式不接受任何 TLS 字段（SNI / 证书 / pin / ECH 等），服务端也不会出现 `tls_cert`、`tls_key`、`ech_keys`。两种安全层都直接跑在 TCP 上，不复用上下行双连接。
+`security` 默认 `tls`，只能填 `tls` 或 `enc`。TLS 模式下还可用 `sni`、`tls_pins`、`ech_config` 等 TLS 字段；ENC 模式不接受任何 TLS 字段（SNI / 证书 / pin / ECH 等），服务端也不会出现 `tls_cert`、`tls_key`、`ech_keys`。两种安全层都直接跑在 TCP 上，不复用上下行双连接。
 
 分享链接格式：
 
 ```sh
-nakis://<key>@1.2.3.4:8443?sni=example.com&pin=<sha256hex>#nakis
+nakis://<key>@1.2.3.4:8443?sni=example.com&pin=<spki-sha256>#nakis
 nakis://<key>@1.2.3.4:8443?security=enc#nakis
 ```
 
@@ -117,7 +117,7 @@ Nakis 在 TCP 上承载一套复用层，复用层里同时跑流与 datagram；
 
 | `security` | 说明 |
 | --- | --- |
-| `tls`（默认） | TCP 上跑标准 TLS 1.3 + HMAC 绑定认证，支持证书指纹、系统 CA 与 ECH；提供前向保密 |
+| `tls`（默认） | TCP 上跑标准 TLS 1.3 + HMAC 绑定认证，支持证书公钥指纹、系统 CA 与 ECH；提供前向保密 |
 | `enc` | 自定义「海豹」握手与帧格式，统一密钥双向认证 + ChaCha20-Poly1305，密钥每 2 分钟轮换；不启用证书、ECH、SNI |
 
 ENC 说明：

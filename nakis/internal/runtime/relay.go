@@ -22,13 +22,6 @@ func closeWrite(c net.Conn) error {
 	return nil
 }
 
-func abortConn(c net.Conn) {
-	if l, ok := c.(interface{ SetLinger(int) error }); ok {
-		_ = l.SetLinger(0)
-	}
-	_ = c.Close()
-}
-
 func abortStream(c net.Conn) {
 	if a, ok := c.(aborter); ok {
 		_ = a.Abort()
@@ -38,6 +31,13 @@ func abortStream(c net.Conn) {
 		}
 		_ = c.Close()
 	}
+}
+
+func pipe(dst, src net.Conn) error {
+	if _, err := io.Copy(dst, src); err != nil {
+		return err
+	}
+	return closeWrite(dst)
 }
 
 func Ferry(local, remote net.Conn) {
@@ -52,30 +52,23 @@ func Ferry(local, remote net.Conn) {
 			_ = remote.Close()
 		})
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if _, err := io.Copy(remote, local); err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				finish(nil)
-			} else {
-				finish(err)
-			}
+	pump := func(dst, src net.Conn) {
+		err := pipe(dst, src)
+		if err == nil {
 			return
 		}
-		if err := closeWrite(remote); err != nil {
-			finish(err)
-		}
-	}()
-	if _, err := io.Copy(local, remote); err != nil {
 		if errors.Is(err, net.ErrClosed) {
 			finish(nil)
 		} else {
 			finish(err)
 		}
-	} else if err := closeWrite(local); err != nil {
-		finish(err)
 	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pump(remote, local)
+	}()
+	pump(local, remote)
 	<-done
 	finish(nil)
 }

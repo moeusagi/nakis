@@ -1,8 +1,9 @@
 package scheduler
 
 import (
-	"github.com/n-yarvex/nakis/internal/autotune"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/autotune"
 )
 
 type Mood uint8
@@ -39,8 +40,6 @@ type Tune struct {
 	MaxFrame   int
 	MinDelay   time.Duration
 	MaxDelay   time.Duration
-	History    int
-	Hold       int
 	Pack       int
 	Tail       int
 	Lull       time.Duration
@@ -60,8 +59,6 @@ func HomeTune() Tune {
 		MaxFrame:   16 << 10,
 		MinDelay:   120 * time.Microsecond,
 		MaxDelay:   2 * time.Millisecond,
-		History:    32,
-		Hold:       4,
 		Pack:       20 << 10,
 		Tail:       512,
 		Lull:       200 * time.Microsecond,
@@ -117,5 +114,4 @@ type Tally struct {
 	RTTVar     time.Duration
 	Queue      time.Duration
 	Goodput    float64
-	Pacer      uint64
 }

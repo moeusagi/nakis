@@ -3,13 +3,14 @@ package nmux
 import (
 	"bufio"
 	"encoding/binary"
-	"github.com/n-yarvex/nakis/internal/scheduler"
 	"io"
 	mrand "math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/n-yarvex/nakis/internal/scheduler"
 )
 
 const (
@@ -43,6 +44,34 @@ type Tune struct {
 	MaxWindow        int
 }
 
+type queue struct {
+	head *Wisp
+	tail *Wisp
+}
+
+func (q *queue) push(st *Wisp) {
+	st.next = nil
+	if q.tail == nil {
+		q.head = st
+	} else {
+		q.tail.next = st
+	}
+	q.tail = st
+}
+
+func (q *queue) pop() *Wisp {
+	st := q.head
+	if st == nil {
+		return nil
+	}
+	q.head = st.next
+	if q.head == nil {
+		q.tail = nil
+	}
+	st.next = nil
+	return st
+}
+
 type Den struct {
 	conn   io.ReadWriteCloser
 	client bool
@@ -58,12 +87,9 @@ type Den struct {
 
 	wmu    sync.Mutex
 	urgent []byte
-	head   *Wisp
-	tail   *Wisp
-	shead  *Wisp
-	stail  *Wisp
-	fhead  *Wisp
-	ftail  *Wisp
+	fast   queue
+	small  queue
+	normal queue
 	wake   chan struct{}
 
 	rtt           atomic.Int64
@@ -90,23 +116,15 @@ type Den struct {
 	draining      atomic.Bool
 }
 
-func Client(conn io.ReadWriteCloser) *Den { return newDen(conn, true, false, Tune{}) }
 func ClientWith(conn io.ReadWriteCloser, o Tune) *Den {
-	return newDen(conn, true, false, o)
+	return newDen(conn, true, o)
 }
+
 func ServerWith(conn io.ReadWriteCloser, o Tune) *Den {
-	return newDen(conn, false, true, o)
-}
-func ClientAcceptingWith(conn io.ReadWriteCloser, o Tune) *Den {
-	return newDen(conn, true, true, o)
+	return newDen(conn, false, o)
 }
 
-func Server(conn io.ReadWriteCloser) *Den { return newDen(conn, false, true, Tune{}) }
-func ClientAccepting(conn io.ReadWriteCloser) *Den {
-	return newDen(conn, true, true, Tune{})
-}
-
-func newDen(conn io.ReadWriteCloser, client, accept bool, o Tune) *Den {
+func newDen(conn io.ReadWriteCloser, client bool, o Tune) *Den {
 	s := &Den{
 		conn:          conn,
 		client:        client,
@@ -121,28 +139,14 @@ func newDen(conn io.ReadWriteCloser, client, accept bool, o Tune) *Den {
 		silentPing:    defaultDur(o.SilentPing, silentPing),
 		pongTimeout:   defaultDur(o.PongTimeout, pongTimeout),
 		halfClose:     defaultDur(o.HalfCloseTimeout, 2*time.Minute),
-		initialWindow: defaultInt(o.InitialWindow, initialWindow),
-		maxWindow:     defaultInt(o.MaxWindow, maxWindow),
+		initialWindow: max(safeInitialCredit, min(defaultInt(o.InitialWindow, initialWindow), maxStreamWindow)),
 		writeTimeout:  defaultDur(o.WriteTimeout, writeTimeout),
 		budget:        o.Budget,
 	}
-	if s.initialWindow < safeInitialCredit {
-		s.initialWindow = safeInitialCredit
-	}
-	if s.initialWindow > maxStreamWindow {
-		s.initialWindow = maxStreamWindow
-	}
-	if s.maxWindow < s.initialWindow {
-		s.maxWindow = s.initialWindow
-	}
-	if s.maxWindow > maxStreamWindow {
-		s.maxWindow = maxStreamWindow
-	}
+	s.maxWindow = max(s.initialWindow, min(defaultInt(o.MaxWindow, maxWindow), maxStreamWindow))
 	s.windowHint.Store(int64(s.initialWindow))
 	if !client {
 		s.nextID = 2
-	}
-	if accept {
 		s.accepts = make(chan *Wisp, acceptBacklog)
 	}
 	s.empty = nanotime()
@@ -159,16 +163,18 @@ func (s *Den) Open(kind byte, addr []byte) (*Wisp, error) {
 	}
 	now := nanotime()
 	s.mu.Lock()
-	if s.err != nil || s.retire(now) || s.draining.Load() {
-		err, end := s.err, s.err == nil && len(s.streams) == 0
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return nil, err
+	}
+	if s.retire(now) || s.draining.Load() {
+		end := len(s.streams) == 0
 		s.mu.Unlock()
 		if end {
 			s.end()
 		}
-		if err == nil {
-			err = ErrClosed
-		}
-		return nil, err
+		return nil, ErrClosed
 	}
 	id := s.nextID
 	s.nextID += 2
@@ -230,9 +236,11 @@ func (s *Den) Err() error {
 
 func (s *Den) remove(id uint32) {
 	s.mu.Lock()
-	delete(s.streams, id)
-	if len(s.streams) == 0 {
-		s.empty = nanotime()
+	if _, ok := s.streams[id]; ok {
+		delete(s.streams, id)
+		if len(s.streams) == 0 {
+			s.empty = nanotime()
+		}
 	}
 	end := s.retired && len(s.streams) == 0
 	s.mu.Unlock()
@@ -242,8 +250,10 @@ func (s *Den) remove(id uint32) {
 }
 
 func (s *Den) retire(now int64) bool {
-	if s.client && !s.retired && s.retireAfter > 0 && (now-s.lastRecv.Load() > int64(s.retireAfter) ||
-		len(s.streams) == 0 && now-s.empty > int64(s.retireAfter)) {
+	if !s.client || s.retired || s.retireAfter <= 0 {
+		return s.retired
+	}
+	if now-s.lastRecv.Load() > int64(s.retireAfter) || (len(s.streams) == 0 && now-s.empty > int64(s.retireAfter)) {
 		s.retired = true
 	}
 	return s.retired
@@ -311,82 +321,24 @@ func (s *Den) schedule(st *Wisp) {
 	notify(s.wake)
 }
 
-func (s *Den) pushFast(st *Wisp) {
-	if s.ftail == nil {
-		s.fhead = st
-	} else {
-		s.ftail.next = st
-	}
-	s.ftail = st
-	st.next = nil
-}
-
-func (s *Den) popFast() *Wisp {
-	st := s.fhead
-	if st == nil {
-		return nil
-	}
-	s.fhead = st.next
-	if s.fhead == nil {
-		s.ftail = nil
-	}
-	st.next = nil
-	st.queued, st.queueSmall = false, false
-	return st
-}
-
-func (s *Den) fastCount() int {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	n := 0
-	for st := s.fhead; st != nil; st = st.next {
-		n++
-	}
-	return n
-}
-
 func (s *Den) push(st *Wisp) {
 	if st.queueSmall {
-		if s.stail == nil {
-			s.shead = st
-		} else {
-			s.stail.next = st
-		}
-		s.stail = st
+		s.small.push(st)
 		return
 	}
-	if s.tail == nil {
-		s.head = st
-	} else {
-		s.tail.next = st
-	}
-	s.tail = st
+	s.normal.push(st)
 }
 
 func (s *Den) popQ(small bool) *Wisp {
+	var st *Wisp
 	if small {
-		st := s.shead
-		if st == nil {
-			return nil
-		}
-		s.shead = st.next
-		if s.shead == nil {
-			s.stail = nil
-		}
-		st.next = nil
+		st = s.small.pop()
+	} else {
+		st = s.normal.pop()
+	}
+	if st != nil {
 		st.queued, st.queueSmall = false, false
-		return st
 	}
-	st := s.head
-	if st == nil {
-		return nil
-	}
-	s.head = st.next
-	if s.head == nil {
-		s.tail = nil
-	}
-	st.next = nil
-	st.queued, st.queueSmall = false, false
 	return st
 }
 
@@ -407,13 +359,13 @@ func (s *Den) report(smp scheduler.Whiff) {
 func (s *Den) scan() (queued, streams, small int) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	for st := s.head; st != nil; st = st.next {
+	for st := s.normal.head; st != nil; st = st.next {
 		st.mu.Lock()
 		queued += len(st.out)
 		st.mu.Unlock()
 		streams++
 	}
-	for st := s.shead; st != nil; st = st.next {
+	for st := s.small.head; st != nil; st = st.next {
 		st.mu.Lock()
 		queued += len(st.out)
 		st.mu.Unlock()
@@ -436,19 +388,6 @@ func countFrames(b []byte) int {
 	return n
 }
 
-func frameEnds(b []byte) []int {
-	var out []int
-	for pos := 0; pos+headerSize <= len(b); {
-		ln := int(binary.BigEndian.Uint16(b[pos+5 : pos+7]))
-		pos += headerSize + ln
-		if pos > len(b) {
-			break
-		}
-		out = append(out, pos)
-	}
-	return out
-}
-
 func (s *Den) writeChunk(p []byte) error {
 	if len(p) == 0 {
 		return nil
@@ -456,13 +395,9 @@ func (s *Den) writeChunk(p []byte) error {
 	if c, ok := s.conn.(net.Conn); ok && s.writeTimeout > 0 {
 		timeout := s.writeTimeout
 		if rtt := time.Duration(s.rtt.Load()); rtt > 0 {
-			if d := 2 * rtt; d > timeout {
-				timeout = d
-			}
+			timeout = max(timeout, 2*rtt)
 		}
-		if timeout > 2*time.Minute {
-			timeout = 2 * time.Minute
-		}
+		timeout = min(timeout, 2*time.Minute)
 		_ = c.SetWriteDeadline(time.Now().Add(timeout))
 		defer c.SetWriteDeadline(time.Time{})
 	}
@@ -477,6 +412,21 @@ func (s *Den) writeChunk(p []byte) error {
 		p = p[n:]
 	}
 	return nil
+}
+
+func (s *Den) writeChunks(buf []byte) (int, error) {
+	off := 0
+	for _, n := range s.agg.Chunks(len(buf)) {
+		n = min(n, len(buf)-off)
+		if n <= 0 {
+			continue
+		}
+		if err := s.writeChunk(buf[off : off+n]); err != nil {
+			return off, err
+		}
+		off += n
+	}
+	return off, nil
 }
 
 func (s *Den) drainUrgent() []byte {
@@ -503,13 +453,13 @@ func (s *Den) writeLoop() {
 		for {
 			s.wmu.Lock()
 			urgent := len(s.urgent)
+			fast := s.fast.head != nil
 			s.wmu.Unlock()
-			fast := s.fastCount()
 			queued, streams, small := s.scan()
-			if urgent == 0 && fast == 0 && queued == 0 {
+			if urgent == 0 && !fast && queued == 0 {
 				break
 			}
-			if fast > 0 {
+			if fast {
 				if urgent > 0 {
 					buf = s.drainUrgent()
 				} else {
@@ -518,18 +468,9 @@ func (s *Den) writeLoop() {
 				if len(buf) == 0 {
 					continue
 				}
-				for _, n := range s.agg.Chunks(len(buf)) {
-					if n > len(buf) {
-						n = len(buf)
-					}
-					if n <= 0 {
-						continue
-					}
-					if err := s.writeChunk(buf[:n]); err != nil {
-						s.fail(err)
-						return
-					}
-					buf = buf[n:]
+				if _, err := s.writeChunks(buf); err != nil {
+					s.fail(err)
+					return
 				}
 				continue
 			}
@@ -553,7 +494,10 @@ func (s *Den) writeLoop() {
 					}
 				}
 			}
-			if s.fastCount() > 0 {
+			s.wmu.Lock()
+			hasFast := s.fast.head != nil
+			s.wmu.Unlock()
+			if hasFast {
 				continue
 			}
 			s.wmu.Lock()
@@ -566,21 +510,11 @@ func (s *Den) writeLoop() {
 			buf = s.batch(buf[:0], plan.Batch, plan.Frame)
 			frames := countFrames(buf)
 			t0 := time.Now()
-			chunks := s.agg.Chunks(len(buf))
-			off := 0
-			for _, n := range chunks {
-				if n > len(buf)-off {
-					n = len(buf) - off
-				}
-				if n <= 0 {
-					continue
-				}
-				if err := s.writeChunk(buf[off : off+n]); err != nil {
-					s.report(scheduler.Whiff{Bytes: off, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
-					s.fail(err)
-					return
-				}
-				off += n
+			written, err := s.writeChunks(buf)
+			if err != nil {
+				s.report(scheduler.Whiff{Bytes: written, Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: false})
+				s.fail(err)
+				return
 			}
 			s.report(scheduler.Whiff{Bytes: len(buf), Queued: queued, Urgent: urgent, Streams: streams, Small: small, Frames: frames, Took: time.Since(t0), RTT: rtt, At: time.Now(), Success: true})
 			if len(buf) == 0 {
@@ -593,26 +527,21 @@ func (s *Den) writeLoop() {
 	}
 }
 
-func (s *Den) hasUrgent() bool {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	return len(s.urgent) > 0
-}
-
 func (s *Den) batchFast(b []byte) []byte {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	for {
-		st := s.popFast()
+		st := s.fast.pop()
 		if st == nil {
 			return b
 		}
+		st.queued, st.queueSmall = false, false
 		var more bool
 		b, more = st.take(b, maxPayload)
 		if more {
 			st.queueSmall = false
 			st.queued = true
-			s.pushFast(st)
+			s.fast.push(st)
 		}
 		if len(b) > 0 {
 			return b
@@ -898,10 +827,10 @@ func (s *Den) sendPing(now int64) uint64 {
 
 func (s *Den) addr(remote bool) net.Addr {
 	c, ok := s.conn.(net.Conn)
-	switch {
-	case !ok:
+	if !ok {
 		return nil
-	case remote:
+	}
+	if remote {
 		return c.RemoteAddr()
 	}
 	return c.LocalAddr()
@@ -913,13 +842,7 @@ func (s *Den) RTT() time.Duration { return time.Duration(s.rtt.Load()) }
 
 func (s *Den) Idle() time.Duration { return time.Duration(nanotime() - s.lastRecv.Load()) }
 
-func (s *Den) PingNow() {
-	now := nanotime()
-	if s.pinged.Load() > s.lastRecv.Load() {
-		return
-	}
-	s.sendPing(now)
-}
+func (s *Den) PingNow() { s.ping(nanotime()) }
 
 type Glance struct {
 	Streams int

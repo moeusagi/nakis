@@ -19,9 +19,13 @@ import (
 	"net"
 	"strings"
 	"time"
-
-	"github.com/n-yarvex/nakis/internal/config"
 )
+
+type ECH struct {
+	Config string `json:"config"`
+	Key    string `json:"key"`
+	Retry  bool   `json:"retry"`
+}
 
 type ClientKit struct {
 	ServerName string
@@ -32,7 +36,7 @@ type ClientKit struct {
 type ServerKit struct {
 	CertFile string
 	KeyFile  string
-	ECHKeys  []config.ECH
+	ECHKeys  []ECH
 }
 
 func Pin(cert *x509.Certificate) string {
@@ -40,7 +44,7 @@ func Pin(cert *x509.Certificate) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func cleanPin(p string) (string, error) {
+func CleanPin(p string) (string, error) {
 	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
 	if raw, err := hex.DecodeString(p); err != nil || len(raw) != sha256.Size {
 		return "", fmt.Errorf("pin %q is not a sha256 hex digest", p)
@@ -64,9 +68,7 @@ func ClientTLS(o ClientKit) (*tls.Config, error) {
 			return nil, errors.New("ech needs sni: the real server name that travels inside the encrypted hello")
 		}
 		cfg.EncryptedClientHelloConfigList = list
-		cfg.MinVersion = tls.VersionTLS13
 	}
-
 	if len(o.Pins) == 0 {
 		if o.ServerName == "" {
 			return nil, errors.New("tls needs sni or tls_pins")
@@ -75,7 +77,7 @@ func ClientTLS(o ClientKit) (*tls.Config, error) {
 	}
 	pins := make(map[string]struct{}, len(o.Pins))
 	for _, p := range o.Pins {
-		n, err := cleanPin(p)
+		n, err := CleanPin(p)
 		if err != nil {
 			return nil, err
 		}
@@ -217,5 +219,3 @@ func HatchCert(names ...string) (certPEM, keyPEM []byte, pin string, err error) 
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	return certPEM, keyPEM, Pin(leaf), nil
 }
-
-func CleanPin(p string) (string, error) { return cleanPin(p) }

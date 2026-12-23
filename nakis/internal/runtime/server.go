@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/n-yarvex/nakis/internal/autotune"
 	"io"
 	"log/slog"
 	"net"
@@ -17,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/n-yarvex/nakis/internal/autotune"
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/doh"
 	"github.com/n-yarvex/nakis/internal/nmux"
@@ -87,7 +87,7 @@ func Burrow(cfg config.Server, logger *slog.Logger) (*Lair, error) {
 }
 
 func (l *Lair) ListenAndServe(ctx context.Context) error {
-	lc := net.ListenConfig{Control: congestion("bbr", nil)}
+	lc := net.ListenConfig{Control: congestion("bbr")}
 	ln, err := lc.Listen(ctx, "tcp", l.cfg.Listen)
 	if err != nil {
 		return err
@@ -280,7 +280,7 @@ func (l *Lair) handleConn(ctx context.Context, raw net.Conn, mark *connMark) {
 		_ = tc.Close()
 		return
 	}
-	if !protocol.GoodHello(l.key, bind, peek) {
+	if len(peek) != protocol.AuthSize || !protocol.Match(l.key, bind, peek) {
 		l.logger.Debug("合言葉が違う子がいたから、そっと戸を閉めたよ", "remote", raw.RemoteAddr().String())
 		shoo(tc)
 		_ = tc.Close()
@@ -470,7 +470,7 @@ func blockedAddr(addr netip.Addr) bool {
 }
 
 func (l *Lair) dialer() *net.Dialer {
-	cc := congestion("bbr", nil)
+	cc := congestion("bbr")
 	return &net.Dialer{
 		Timeout:   serverDialTimeout,
 		KeepAlive: keepaliveDefault,
