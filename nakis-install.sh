@@ -1477,6 +1477,7 @@ main() {
     sync-cert) do_sync_cert ;;
     check)     do_check ;;
     tune)      tune_system ;;
+    timesync)  do_timesync ;;
     uninstall) do_uninstall "${1:-}" ;;
     menu)      menu ;;
     help|-h|--help) usage ;;
