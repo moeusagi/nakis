@@ -103,7 +103,7 @@ nakis key -out paw.key
 分享链接格式：
 
 ```sh
-nakis://<key>@1.2.3.4:8443?sni=example.com&pin=<sha256hex>#nakis
+nakis://<key>@1.2.3.4:8443?sni=example.com&pin=<spki-sha256>#nakis
 nakis://<key>@1.2.3.4:8443?security=enc#nakis
 ```
 
