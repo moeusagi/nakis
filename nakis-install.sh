@@ -1521,7 +1521,7 @@ proc_is() {
   local pid=$1 want=$2 cmd=
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  if [ -r "/proc/$pid/cmdline" ]; then cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+  if [ -r "/proc/$pid/cmdline" ]; then cmd=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline")
   else cmd=$(ps -p "$pid" -o args= 2>/dev/null); fi
   [[ "$cmd" == *"$want"* ]]
 }
