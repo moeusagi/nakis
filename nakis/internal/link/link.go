@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/n-yarvex/nakis/internal/config"
-	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/secure"
 )
 
@@ -24,8 +23,6 @@ type Bud struct {
 	Name   string
 	Config config.Client
 }
-
-var linkBits = []string{"security", "sni", "pin", "ech", "alt"}
 
 func esc(s string) string {
 	s = url.QueryEscape(s)
@@ -46,68 +43,38 @@ func MakeLink(c config.Client, name string) (string, error) {
 	if err := c.Tidy(); err != nil {
 		return "", err
 	}
-	list, err := config.CleanServers(c.Server)
-	if err != nil {
-		return "", err
+	servers := strings.Split(c.Server, ",")
+	var b strings.Builder
+	b.WriteString(linkScheme)
+	b.WriteString(c.Key)
+	b.WriteByte('@')
+	b.WriteString(servers[0])
+	sep := byte('?')
+	add := func(k, v string) {
+		b.WriteByte(sep)
+		sep = '&'
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(esc(v))
 	}
-	servers := strings.Split(list, ",")
-	enc := c.Security == "enc"
-	sni := ""
-	if !enc && c.SNI != "" {
-		if sni, err = config.CleanHost(c.SNI); err != nil {
-			return "", fmt.Errorf("sni: %w", err)
-		}
+	if c.Security == "enc" {
+		add("security", "enc")
 	}
-	k, err := paw.Pick(c.Key)
-	if err != nil {
-		return "", fmt.Errorf("key: %w", err)
+	if c.SNI != "" {
+		add("sni", c.SNI)
 	}
-	q := map[string]string{}
-	if enc {
-		q["security"] = "enc"
+	if len(c.TLSPins) > 0 {
+		add("pin", strings.Join(c.TLSPins, ","))
 	}
-	if sni != "" {
-		q["sni"] = sni
-	}
-	if !enc && len(c.TLSPins) > 0 {
-		pins := make([]string, len(c.TLSPins))
-		for i, p := range c.TLSPins {
-			if pins[i], err = secure.CleanPin(p); err != nil {
-				return "", err
-			}
-		}
-		q["pin"] = strings.Join(pins, ",")
-	}
-	if !enc && c.ECHConfig != "" {
+	if c.ECHConfig != "" {
 		raw, err := base64.StdEncoding.DecodeString(c.ECHConfig)
 		if err != nil {
 			return "", fmt.Errorf("ech_config: %w", err)
 		}
-		q["ech"] = base64.RawURLEncoding.EncodeToString(raw)
+		add("ech", base64.RawURLEncoding.EncodeToString(raw))
 	}
 	if len(servers) > 1 {
-		q["alt"] = strings.Join(servers[1:], ",")
-	}
-	var b strings.Builder
-	b.WriteString(linkScheme)
-	b.WriteString(k.String())
-	b.WriteByte('@')
-	b.WriteString(servers[0])
-	first := true
-	for _, k := range linkBits {
-		v, ok := q[k]
-		if !ok {
-			continue
-		}
-		if first {
-			b.WriteByte('?')
-			first = false
-		} else {
-			b.WriteByte('&')
-		}
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(esc(v))
+		add("alt", strings.Join(servers[1:], ","))
 	}
 	if name != "" {
 		b.WriteByte('#')
@@ -119,15 +86,12 @@ func MakeLink(c config.Client, name string) (string, error) {
 func ReadLink(s string) (Bud, error) {
 	var n Bud
 	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(strings.ToLower(s), linkScheme) {
+	if len(s) < len(linkScheme) || !strings.EqualFold(s[:len(linkScheme)], linkScheme) {
 		return n, errors.New("not a nakis:// link")
 	}
-	u, err := url.Parse(s)
+	u, err := url.Parse(linkScheme + s[len(linkScheme):])
 	if err != nil {
 		return n, fmt.Errorf("bad link: %w", err)
-	}
-	if !strings.EqualFold(u.Scheme, "nakis") {
-		return n, errors.New("not a nakis:// link")
 	}
 	if u.User == nil || u.User.Username() == "" {
 		return n, errors.New("link has no key before the @")
@@ -137,10 +101,6 @@ func ReadLink(s string) (Bud, error) {
 	}
 	if _, has := u.User.Password(); has {
 		return n, errors.New("link must not carry a password")
-	}
-	key, err := paw.Pick(u.User.Username())
-	if err != nil {
-		return n, fmt.Errorf("key: %w", err)
 	}
 	if u.Hostname() == "" || u.Port() == "" {
 		return n, errors.New("link needs host:port")
@@ -165,48 +125,24 @@ func ReadLink(s string) (Bud, error) {
 		}
 	}
 	c := config.CozyClient()
-	c.Key = key.String()
+	c.Key = u.User.Username()
 	c.Server = net.JoinHostPort(u.Hostname(), u.Port())
-	if alt, ok := q["alt"]; ok {
-		var alts []string
-		for _, item := range strings.Split(alt[0], ",") {
-			if strings.TrimSpace(item) == "" {
-				return n, errors.New("alt contains an empty server")
-			}
-			srv, err := config.CleanServer(item)
-			if err != nil {
-				return n, fmt.Errorf("alt: %w", err)
-			}
-			alts = append(alts, srv)
-		}
-		c.Server += "," + strings.Join(alts, ",")
-	}
-	if c.Server, err = config.CleanServers(c.Server); err != nil {
-		return n, err
+	if alt := q.Get("alt"); alt != "" {
+		c.Server += "," + alt
 	}
 	if v := q.Get("security"); v != "" {
 		switch v {
-		case "tls":
-			c.Security = "tls"
-		case "enc":
-			c.Security = "enc"
+		case "tls", "enc":
+			c.Security = v
 		default:
 			return n, fmt.Errorf("security: want tls or enc, got %q", v)
 		}
 	}
 	if v := q.Get("sni"); v != "" {
-		if c.SNI, err = config.CleanHost(v); err != nil {
-			return n, fmt.Errorf("sni: %w", err)
-		}
+		c.SNI = v
 	}
 	if v := q.Get("pin"); v != "" {
-		for _, item := range strings.Split(v, ",") {
-			norm, err := secure.CleanPin(item)
-			if err != nil {
-				return n, err
-			}
-			c.TLSPins = append(c.TLSPins, norm)
-		}
+		c.TLSPins = strings.Split(v, ",")
 	}
 	if v := q.Get("ech"); v != "" {
 		raw, err := unb64(v)
@@ -249,10 +185,6 @@ func ReadSub(body []byte) ([]Bud, []error) {
 		nodes = append(nodes, node)
 	}
 	return nodes, errs
-}
-
-func MakeSub(links []string) string {
-	return base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n") + "\n"))
 }
 
 func MakeBud(s config.Server, host, sni string, port int) (config.Client, error) {

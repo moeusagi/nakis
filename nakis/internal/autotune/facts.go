@@ -17,15 +17,11 @@ type Nose struct {
 	small    float64
 	timeout  float64
 	failures int
-	success  int
-	last     time.Time
-	samples  int
 }
 
 func (e *Nose) Sniff(s Sample) Notes {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.samples++
 	if s.RTT > 0 {
 		if e.rttLong == 0 {
 			e.rttLong, e.rttShort, e.rttMin = s.RTT, s.RTT, s.RTT
@@ -75,28 +71,17 @@ func (e *Nose) Sniff(s Sample) Notes {
 	e.small = fEWMA(e.small, sm, 16)
 	t := 0.0
 	if s.Success {
-		e.success++
 		e.failures = 0
 	} else {
 		e.failures++
 		t = 1
 	}
 	e.timeout = fEWMA(e.timeout, t, 2)
-	if !s.Now.IsZero() {
-		e.last = s.Now
-	}
 	return Notes{
 		RTT: e.rttLong, RTTShort: e.rttShort, RTTVar: e.rttVar, RTTMin: e.rttMin,
 		Queue: e.queue, Goodput: e.goodput, Stall: e.stall, Small: e.small,
-		Timeout: e.timeout, Failures: e.failures, Successes: e.success,
-		LastNeeded: e.samples < 3, At: e.last,
+		Timeout: e.timeout, Failures: e.failures,
 	}
-}
-
-func (e *Nose) Reset() {
-	e.mu.Lock()
-	*e = Nose{}
-	e.mu.Unlock()
 }
 
 func fEWMA(old, cur float64, shift int) float64 {

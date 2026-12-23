@@ -29,6 +29,11 @@ func Match(id paw.Key, binding, got []byte) bool {
 	return hmac.Equal(Purr(id, binding), got)
 }
 
+func Ack(id paw.Key, binding []byte) []byte {
+	s := id.Knead("nakis/ack", binding)
+	return s[:]
+}
+
 type MewError struct {
 	Code byte
 	Msg  string
@@ -196,29 +201,8 @@ func UnpackPuff(p []byte) (string, uint16, []byte, error) {
 }
 
 func HostText(host string, port uint16) string {
-	return hostJoin(host, port)
-}
-
-func hostJoin(host string, port uint16) string {
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		return "[" + host + "]:" + strconv.Itoa(int(port))
 	}
 	return host + ":" + strconv.Itoa(int(port))
-}
-
-func Hello(id paw.Key, binding []byte) []byte {
-	return Purr(id, binding)
-}
-
-func GoodHello(id paw.Key, binding, hello []byte) bool {
-	return len(hello) == AuthSize && Match(id, binding, hello)
-}
-
-func Ack(id paw.Key, binding []byte) []byte {
-	s := id.Knead("nakis/ack", binding)
-	return s[:]
-}
-
-func GoodAck(id paw.Key, binding, ack []byte) bool {
-	return len(ack) == AuthSize && hmac.Equal(Ack(id, binding), ack)
 }

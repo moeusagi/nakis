@@ -2,10 +2,10 @@ package runtime
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/n-yarvex/nakis/internal/autotune"
 	"io"
 	"log/slog"
 	"math/rand"
@@ -16,9 +16,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/n-yarvex/nakis/internal/autotune"
 	"github.com/n-yarvex/nakis/internal/config"
 	"github.com/n-yarvex/nakis/internal/doh"
 	"github.com/n-yarvex/nakis/internal/nmux"
@@ -355,7 +355,6 @@ type Kitten struct {
 	active  map[*leash]struct{}
 	closing bool
 	firstUp atomic.Bool
-	pinged  atomic.Bool
 }
 
 func Hatch(cfg config.Client, logger *slog.Logger) (*Kitten, error) {
@@ -419,7 +418,7 @@ func Hatch(cfg config.Client, logger *slog.Logger) (*Kitten, error) {
 	k.scout.dialer = net.Dialer{
 		Timeout:   dialTimeoutDefault,
 		KeepAlive: keepaliveDefault,
-		Control:   congestion("bbr", nil),
+		Control:   congestion("bbr"),
 	}
 	for _, item := range strings.Split(cfg.Server, ",") {
 		host, port, err := net.SplitHostPort(strings.TrimSpace(item))
@@ -431,16 +430,6 @@ func Hatch(cfg config.Client, logger *slog.Logger) (*Kitten, error) {
 	}
 	logger.Info("にゃ～クライアントの準備ができたよ", "server", cfg.Server, "security", cfg.Security, "ech", cfg.ECHConfig != "", "pinned", len(cfg.TLSPins) > 0)
 	return k, nil
-}
-
-func (k *Kitten) pingHint(err error) {
-	if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
-		return
-	}
-	if k.pinged.CompareAndSwap(false, true) {
-		k.logger.Warn("サーバーがにゃっと返事する前に切れちゃった…キーか機嫌を確認してね", "err", err)
-		time.AfterFunc(30*time.Second, func() { k.pinged.Store(false) })
-	}
 }
 
 func (k *Kitten) poke() {
@@ -1061,7 +1050,7 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 		return nil, err
 	}
 	_ = tc.SetWriteDeadline(time.Now().Add(s.handshake))
-	_, err = tc.Write(protocol.Hello(s.key, bind))
+	_, err = tc.Write(protocol.Purr(s.key, bind))
 	_ = tc.SetWriteDeadline(time.Time{})
 	if err != nil {
 		return nil, err
@@ -1073,7 +1062,7 @@ func (s *scout) secure(ctx context.Context, raw net.Conn) (*carrier, error) {
 		return nil, err
 	}
 	_ = tc.SetReadDeadline(time.Time{})
-	if !protocol.GoodAck(s.key, bind, ack) {
+	if len(ack) != protocol.AuthSize || !hmac.Equal(protocol.Ack(s.key, bind), ack) {
 		_ = tc.Close()
 		return nil, errors.New("auth refused")
 	}
@@ -1200,24 +1189,6 @@ func (s *scout) adoptLosers(results <-chan raceResult, left int, cancel context.
 		}
 	}
 	cancel()
-}
-
-func congestion(name string, logger *slog.Logger) func(string, string, syscall.RawConn) error {
-	if name == "" {
-		return nil
-	}
-	return func(_, _ string, rc syscall.RawConn) error {
-		var serr error
-		if err := rc.Control(func(fd uintptr) {
-			serr = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, name)
-		}); err != nil {
-			serr = err
-		}
-		if serr != nil && logger != nil {
-			logger.Warn("別の渋滞回避アルゴリズムに切り替えたかったけど、システムの標準でいくね", "wanted", name, "err", serr)
-		}
-		return nil
-	}
 }
 
 func approach(cur, target int) int {

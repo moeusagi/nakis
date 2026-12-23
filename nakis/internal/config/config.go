@@ -3,7 +3,6 @@ package config
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,13 +17,8 @@ import (
 
 	"github.com/n-yarvex/nakis/internal/paw"
 	"github.com/n-yarvex/nakis/internal/protocol"
+	"github.com/n-yarvex/nakis/internal/secure"
 )
-
-type ECH struct {
-	Config string `json:"config"`
-	Key    string `json:"key"`
-	Retry  bool   `json:"retry"`
-}
 
 type Client struct {
 	Listen      string   `json:"listen"`
@@ -46,20 +40,20 @@ type Client struct {
 }
 
 type Server struct {
-	Listen     string   `json:"listen"`
-	Key        string   `json:"key"`
-	Security   string   `json:"security"`
-	DoH        []string `json:"doh"`
-	LogLevel   string   `json:"log_level"`
-	TLSCert    string   `json:"tls_cert"`
-	TLSKey     string   `json:"tls_key"`
-	ECHKeys    []ECH    `json:"ech_keys"`
-	MaxStreams int      `json:"max_streams"`
-	Window     int      `json:"window"`
-	MaxWindow  int      `json:"max_window"`
-	SendPack   int      `json:"send_pack"`
-	SendTail   int      `json:"send_tail"`
-	ShapeUp    [][2]int `json:"shape_up"`
+	Listen     string       `json:"listen"`
+	Key        string       `json:"key"`
+	Security   string       `json:"security"`
+	DoH        []string     `json:"doh"`
+	LogLevel   string       `json:"log_level"`
+	TLSCert    string       `json:"tls_cert"`
+	TLSKey     string       `json:"tls_key"`
+	ECHKeys    []secure.ECH `json:"ech_keys"`
+	MaxStreams int          `json:"max_streams"`
+	Window     int          `json:"window"`
+	MaxWindow  int          `json:"max_window"`
+	SendPack   int          `json:"send_pack"`
+	SendTail   int          `json:"send_tail"`
+	ShapeUp    [][2]int     `json:"shape_up"`
 }
 
 func CozyClient() Client {
@@ -154,13 +148,20 @@ func normHost(h string) (string, error) {
 	return strings.ToLower(h), nil
 }
 
-func normListen(addr string) error {
+func normListen(addr string, allowZero bool) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return err
 	}
-	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return fmt.Errorf("listen port %q must be 0-65535", port)
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		if allowZero {
+			return fmt.Errorf("port %q must be 0-65535", port)
+		}
+		return errors.New("port must be 1-65535")
+	}
+	if n == 0 && !allowZero {
+		return errors.New("port must be 1-65535")
 	}
 	if host != "" {
 		if _, err := normHost(host); err != nil {
@@ -207,6 +208,34 @@ func normServers(list string) (string, error) {
 	return strings.Join(out, ","), nil
 }
 
+func normSecurity(s string) (string, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return "tls", nil
+	}
+	if s != "tls" && s != "enc" {
+		return "", fmt.Errorf("security must be \"tls\" or \"enc\", got %q", s)
+	}
+	return s, nil
+}
+
+func checkTune(streams, window, maxWindow int) error {
+	if err := okRange("max_streams", streams, 1, 8192); err != nil {
+		return err
+	}
+	if err := okRange("window", window, 16<<10, 256<<20); err != nil {
+		return err
+	}
+	return okRange("max_window", maxWindow, window, 256<<20)
+}
+
+func checkPack(pack, tail int) error {
+	if err := okRange("send_pack", pack, 1024, 65535); err != nil {
+		return err
+	}
+	return okRange("send_tail", tail, 0, pack-1)
+}
+
 func (c *Client) Tidy() error {
 	if c.Server == "" {
 		return errors.New("server is required")
@@ -216,32 +245,20 @@ func (c *Client) Tidy() error {
 		return fmt.Errorf("key: %w", err)
 	}
 	c.Key = k.String()
-	servers, err := normServers(c.Server)
-	if err != nil {
+	if c.Server, err = normServers(c.Server); err != nil {
 		return err
 	}
-	c.Server = servers
-	c.Security = strings.ToLower(strings.TrimSpace(c.Security))
-	if c.Security == "" {
-		c.Security = "tls"
-	}
-	if c.Security != "tls" && c.Security != "enc" {
-		return fmt.Errorf("security must be \"tls\" or \"enc\", got %q", c.Security)
+	if c.Security, err = normSecurity(c.Security); err != nil {
+		return err
 	}
 	c.Listen = MendListen(c.Listen)
-	if err := normListen(c.Listen); err != nil {
+	if err := normListen(c.Listen, true); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if err := okRange("max_carriers", c.MaxCarriers, 1, 256); err != nil {
 		return err
 	}
-	if err := okRange("max_streams", c.MaxStreams, 1, 8192); err != nil {
-		return err
-	}
-	if err := okRange("window", c.Window, 16<<10, 256<<20); err != nil {
-		return err
-	}
-	if err := okRange("max_window", c.MaxWindow, c.Window, 256<<20); err != nil {
+	if err := checkTune(c.MaxStreams, c.Window, c.MaxWindow); err != nil {
 		return err
 	}
 	switch c.Security {
@@ -255,7 +272,7 @@ func (c *Client) Tidy() error {
 			return errors.New("tls needs \"sni\" or \"tls_pins\"")
 		}
 		for i, p := range c.TLSPins {
-			n, err := cleanPin(p)
+			n, err := secure.CleanPin(p)
 			if err != nil {
 				return fmt.Errorf("tls_pins[%d]: %w", i, err)
 			}
@@ -264,7 +281,7 @@ func (c *Client) Tidy() error {
 		if c.ECHConfig != "" {
 			raw, err := base64.StdEncoding.DecodeString(c.ECHConfig)
 			if err != nil || len(raw) == 0 {
-				return fmt.Errorf("ech_config: invalid base64 ECHConfigList")
+				return errors.New("ech_config: invalid base64 ECHConfigList")
 			}
 		}
 		if c.ECHConfig != "" && c.SNI == "" {
@@ -275,10 +292,7 @@ func (c *Client) Tidy() error {
 			return errors.New("TLS fields are not supported with security \"enc\"")
 		}
 	}
-	if err := okRange("send_pack", c.SendPack, 1024, 65535); err != nil {
-		return err
-	}
-	if err := okRange("send_tail", c.SendTail, 0, c.SendPack-1); err != nil {
+	if err := checkPack(c.SendPack, c.SendTail); err != nil {
 		return err
 	}
 	if err := shapeOK(c.ShapeUp); err != nil {
@@ -297,44 +311,27 @@ func (s *Server) Tidy() error {
 		return fmt.Errorf("key: %w", err)
 	}
 	s.Key = key.String()
-	s.Security = strings.ToLower(strings.TrimSpace(s.Security))
-	if s.Security == "" {
-		s.Security = "tls"
-	}
-	if s.Security != "tls" && s.Security != "enc" {
-		return fmt.Errorf("security must be \"tls\" or \"enc\", got %q", s.Security)
+	if s.Security, err = normSecurity(s.Security); err != nil {
+		return err
 	}
 	s.Listen = MendListen(s.Listen)
-	if err := normListen(s.Listen); err != nil {
+	if err := normListen(s.Listen, false); err != nil {
 		return fmt.Errorf("listen: %w", err)
-	}
-	if _, port, err := net.SplitHostPort(s.Listen); err == nil {
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return fmt.Errorf("listen: port must be 1-65535")
-		}
 	}
 	if _, err := ReadLevel(s.LogLevel); err != nil {
 		return err
 	}
-	if err := okRange("max_streams", s.MaxStreams, 1, 8192); err != nil {
-		return err
-	}
-	if err := okRange("window", s.Window, 16<<10, 256<<20); err != nil {
-		return err
-	}
-	if err := okRange("max_window", s.MaxWindow, s.Window, 256<<20); err != nil {
+	if err := checkTune(s.MaxStreams, s.Window, s.MaxWindow); err != nil {
 		return err
 	}
 	switch s.Security {
 	case "tls":
 		for i, k := range s.ECHKeys {
-			conf, err := base64.StdEncoding.DecodeString(k.Config)
-			if err != nil || len(conf) == 0 {
-				return fmt.Errorf("ech_keys[%d].config: invalid base64", i)
+			if err := b64NonEmpty(k.Config); err != nil {
+				return fmt.Errorf("ech_keys[%d].config: %w", i, err)
 			}
-			key, err := base64.StdEncoding.DecodeString(k.Key)
-			if err != nil || len(key) == 0 {
-				return fmt.Errorf("ech_keys[%d].key: invalid base64", i)
+			if err := b64NonEmpty(k.Key); err != nil {
+				return fmt.Errorf("ech_keys[%d].key: %w", i, err)
 			}
 		}
 		if s.TLSCert == "" || s.TLSKey == "" {
@@ -345,17 +342,19 @@ func (s *Server) Tidy() error {
 			return errors.New("TLS fields are not supported with security \"enc\"")
 		}
 	}
-	if err := okRange("send_pack", s.SendPack, 1024, 65535); err != nil {
-		return err
-	}
-	if err := okRange("send_tail", s.SendTail, 0, s.SendPack-1); err != nil {
+	if err := checkPack(s.SendPack, s.SendTail); err != nil {
 		return err
 	}
 	if err := shapeOK(s.ShapeUp); err != nil {
 		return err
 	}
-	if err := dohOK(s.DoH); err != nil {
-		return err
+	return dohOK(s.DoH)
+}
+
+func b64NonEmpty(s string) error {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(raw) == 0 {
+		return errors.New("invalid base64")
 	}
 	return nil
 }
@@ -369,19 +368,6 @@ func ReadLevel(name string) (slog.Level, error) {
 		return l, fmt.Errorf("log_level %q: want debug, info, warn or error", name)
 	}
 	return l, nil
-}
-
-func CleanServers(list string) (string, error) { return normServers(list) }
-func CleanHost(h string) (string, error)       { return normHost(h) }
-func CleanServer(s string) (string, error)     { return normServer(s) }
-
-func cleanPin(p string) (string, error) {
-	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
-	raw, err := hex.DecodeString(p)
-	if err != nil || len(raw) != 32 {
-		return "", fmt.Errorf("pin %q is not a sha256 hex digest", p)
-	}
-	return p, nil
 }
 
 func okRange(name string, v, lo, hi int) error {

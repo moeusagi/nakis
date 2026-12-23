@@ -2,12 +2,12 @@ package runtime
 
 import (
 	"context"
-	"github.com/n-yarvex/nakis/internal/autotune"
-	"github.com/n-yarvex/nakis/internal/doh"
 	"net"
 	"time"
 
+	"github.com/n-yarvex/nakis/internal/autotune"
 	"github.com/n-yarvex/nakis/internal/config"
+	"github.com/n-yarvex/nakis/internal/doh"
 	"github.com/n-yarvex/nakis/internal/nmux"
 	"github.com/n-yarvex/nakis/internal/scheduler"
 )
@@ -35,7 +35,6 @@ const (
 )
 
 func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Tuner) nmux.Tune {
-	o := scheduler.HomeTune()
 	base := sendPack
 	if base <= 0 {
 		if up {
@@ -45,33 +44,17 @@ func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail 
 		}
 	}
 	base = clampInt(base, 1024, 65535)
-	floor := base / 8
-	if floor < 1024 {
-		floor = 1024
-	}
-	frameMax := base / 2
-	if frameMax < 1024 {
-		frameMax = 1024
-	}
-	if frameMax > 16<<10 {
-		frameMax = 16 << 10
-	}
-	frameMin := frameMax / 8
-	if frameMin < 512 {
-		frameMin = 512
-	}
-	if frameMin > 2048 {
-		frameMin = 2048
-	}
-	o.FloorBatch = floor
-	o.CeilBatch = base
-	o.StartBatch = clampInt(base*3/4, floor, base)
-	o.MinFrame = frameMin
-	o.MaxFrame = frameMax
+	lim := autotune.LimitsFor(base, window, maxWindow, maxStreams)
+	o := scheduler.HomeTune()
+	o.FloorBatch = lim.BatchMin
+	o.CeilBatch = lim.BatchMax
+	o.StartBatch = clampInt(base*3/4, lim.BatchMin, base)
+	o.MinFrame = lim.FrameMin
+	o.MaxFrame = lim.FrameMax
+	o.MinDelay = lim.DelayMin
+	o.MaxDelay = lim.DelayMax
 	o.Pack = base
-	if sendTail > 0 {
-		o.Tail = sendTail
-	}
+	o.Tail = sendTail
 	o.Window = window
 	o.MaxWindow = maxWindow
 	o.MaxStreams = maxStreams

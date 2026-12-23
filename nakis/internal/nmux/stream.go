@@ -50,12 +50,7 @@ func newWisp(s *Den, id uint32, kind byte, addr []byte) *Wisp {
 	if h := int(s.windowHint.Load()); h > w && h <= s.maxWindow {
 		w = h
 	}
-	if w > s.maxWindow {
-		w = s.maxWindow
-	}
-	if w < safeInitialCredit {
-		w = safeInitialCredit
-	}
+	w = max(safeInitialCredit, min(w, s.maxWindow))
 	st := &Wisp{
 		sess: s, id: id, kind: kind, addr: addr,
 		window: w, credit: safeInitialCredit, epoch: time.Now(),
@@ -139,10 +134,7 @@ func (st *Wisp) Read(p []byte) (int, error) {
 }
 
 func (st *Wisp) consumed(n int) int {
-	threshold := min(st.window/4, safeInitialCredit)
-	if threshold < 1 {
-		threshold = 1
-	}
+	threshold := max(1, min(st.window/4, safeInitialCredit))
 	if st.unacked += n; st.unacked < threshold {
 		return 0
 	}
@@ -151,14 +143,9 @@ func (st *Wisp) consumed(n int) int {
 	now := time.Now()
 	rtt := st.sess.rtt.Load()
 	if st.window < st.sess.maxWindow && float64(now.Sub(st.epoch))*float64(st.window) < float64(inc)*2*float64(rtt) {
-		newWin := st.window * 2
-		if newWin > st.sess.maxWindow {
-			newWin = st.sess.maxWindow
-		}
-		if newWin > st.window {
-			inc += newWin - st.window
-			st.window = newWin
-		}
+		newWin := min(st.window*2, st.sess.maxWindow)
+		inc += newWin - st.window
+		st.window = newWin
 	}
 	st.epoch = now
 	return inc
@@ -275,19 +262,17 @@ func (st *Wisp) CloseWrite() error {
 		return werr
 	}
 	st.werr, st.finSent = errWriteClosed, true
-	done := st.finRecv
 	finished := false
-	if done {
+	if st.finRecv {
 		finished = st.finishLocked()
 	} else {
 		st.halfTimer = time.AfterFunc(st.sess.halfClose, func() {
 			st.mu.Lock()
-			if st.closed || st.finRecv {
-				st.mu.Unlock()
-				return
-			}
+			expired := !st.closed && !st.finRecv
 			st.mu.Unlock()
-			_ = st.Abort()
+			if expired {
+				_ = st.Abort()
+			}
 		})
 	}
 	st.mu.Unlock()
@@ -298,9 +283,6 @@ func (st *Wisp) CloseWrite() error {
 	}
 	if err != nil {
 		st.abortWith(err)
-		if finished {
-			st.sess.remove(st.id)
-		}
 		return err
 	}
 	if finished {
@@ -309,11 +291,11 @@ func (st *Wisp) CloseWrite() error {
 	return nil
 }
 
-func (st *Wisp) abortWith(err error) {
+func (st *Wisp) abortWith(err error) bool {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
-		return
+		return false
 	}
 	st.closed = true
 	st.finishWriteLocked()
@@ -323,6 +305,7 @@ func (st *Wisp) abortWith(err error) {
 	st.buf, st.off, st.dgrams = nil, 0, nil
 	st.mu.Unlock()
 	st.sess.remove(st.id)
+	return true
 }
 
 func (st *Wisp) finishLocked() bool {
@@ -462,25 +445,12 @@ func (st *Wisp) addCredit(n int) bool {
 	return true
 }
 
-func (st *Wisp) abort() {
-	st.mu.Lock()
-	if st.closed {
-		st.mu.Unlock()
-		return
-	}
-	st.closed = true
-	st.finishWriteLocked()
-	st.rerr, st.werr = ErrReset, ErrReset
-	st.end(ErrReset)
-	st.releaseLocked(st.charged)
-	st.buf, st.off, st.dgrams = nil, 0, nil
-	st.mu.Unlock()
-	st.sess.remove(st.id)
-}
+func (st *Wisp) abort() { st.abortWith(ErrReset) }
 
 func (st *Wisp) refuse() {
-	st.abort()
-	st.sess.control(frameReset, st.id, nil, nil)
+	if st.abortWith(ErrReset) {
+		st.sess.control(frameReset, st.id, nil, nil)
+	}
 }
 
 func (st *Wisp) receiveDgram(p []byte) {
@@ -563,19 +533,8 @@ func (st *Wisp) SetReadDeadline(t time.Time) error  { st.rdl.set(t); return nil 
 func (st *Wisp) SetWriteDeadline(t time.Time) error { st.wdl.set(t); return nil }
 
 func (st *Wisp) Abort() error {
-	st.mu.Lock()
-	if st.closed {
-		st.mu.Unlock()
-		return nil
+	if st.abortWith(ErrReset) {
+		st.sess.control(frameReset, st.id, nil, nil)
 	}
-	st.closed = true
-	st.finishWriteLocked()
-	st.rerr, st.werr = ErrReset, ErrReset
-	st.end(ErrReset)
-	st.releaseLocked(st.charged)
-	st.buf, st.off, st.dgrams = nil, 0, nil
-	st.mu.Unlock()
-	st.sess.control(frameReset, st.id, nil, nil)
-	st.sess.remove(st.id)
 	return nil
 }

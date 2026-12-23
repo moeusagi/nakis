@@ -90,15 +90,8 @@ func readExact(raw net.Conn, dst []byte) error {
 }
 
 func writeExact(raw net.Conn, src []byte) error {
-	for len(src) > 0 {
-		n, err := raw.Write(src)
-		if err != nil {
-			return fmt.Errorf("seal handshake: %w", err)
-		}
-		if n <= 0 {
-			return fmt.Errorf("seal handshake: %w", io.ErrShortWrite)
-		}
-		src = src[n:]
+	if err := writeAll(raw, src); err != nil {
+		return fmt.Errorf("seal handshake: %w", err)
 	}
 	return nil
 }
@@ -185,23 +178,15 @@ func Accept(ctx context.Context, raw net.Conn, cfg Den) (net.Conn, error) {
 		return nil, ErrAuth
 	}
 	k0 := deriveHandshakeKey(ek, sealed)
-	conn, err := newConn(raw, k0, false)
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+	return newConn(raw, k0, false), nil
 }
 
-func clientHandshake(ctx context.Context, raw net.Conn, cfg Call) ([32]byte, error) {
+func clientHandshake(ctx context.Context, raw net.Conn, timeout time.Duration, authKey [32]byte) ([32]byte, error) {
 	var zero [32]byte
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	authKey, err := makeAuthKey(cfg.Key)
-	if err != nil {
-		return zero, err
-	}
-	stop := handshakeDeadline(ctx, raw, cfg.Timeout)
+	stop := handshakeDeadline(ctx, raw, timeout)
 	defer stop()
 
 	epoch := epochOf(timeNow())
@@ -272,22 +257,18 @@ func Dial(ctx context.Context, dial func(context.Context) (net.Conn, error), cfg
 	if dial == nil {
 		return nil, errors.New("seal: nil dialer")
 	}
-	if _, err := makeAuthKey(cfg.Key); err != nil {
+	authKey, err := makeAuthKey(cfg.Key)
+	if err != nil {
 		return nil, err
 	}
 	raw, err := dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	k0, err := clientHandshake(ctx, raw, cfg)
+	k0, err := clientHandshake(ctx, raw, cfg.Timeout, authKey)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
-	conn, err := newConn(raw, k0, true)
-	if err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	return conn, nil
+	return newConn(raw, k0, true), nil
 }

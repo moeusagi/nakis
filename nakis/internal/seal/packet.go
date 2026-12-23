@@ -14,7 +14,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-type sender struct {
+type codec struct {
 	raw   net.Conn
 	k0    [32]byte
 	dir   bool
@@ -28,25 +28,17 @@ type sender struct {
 	buf   []byte
 	pt    []byte
 	err   error
-	mu    sync.Mutex
+}
+
+type sender struct {
+	codec
+	mu sync.Mutex
 }
 
 type receiver struct {
-	raw     net.Conn
-	k0      [32]byte
-	dir     bool
-	epoch   uint64
-	ready   bool
-	aead    cipher.AEAD
-	base    [12]byte
-	seq     uint64
-	emask   [epochSize]byte
-	smask   [seqSize]byte
-	buf     []byte
-	pt      []byte
-	pending []byte
-	err     error
+	codec
 	mu      sync.Mutex
+	pending []byte
 }
 
 type Conn struct {
@@ -56,19 +48,20 @@ type Conn struct {
 	closed   atomic.Bool
 	once     sync.Once
 	closeErr error
-	wmu      sync.Mutex
 }
 
 func newAEAD(key [32]byte) (cipher.AEAD, error) {
 	return chacha20poly1305.New(key[:])
 }
 
-func newConn(raw net.Conn, k0 [32]byte, client bool) (*Conn, error) {
-	s := &sender{raw: raw, k0: k0, dir: client}
-	s.emask = epochMask(k0, client)
-	r := &receiver{raw: raw, k0: k0, dir: !client}
-	r.emask = epochMask(k0, !client)
-	return &Conn{sender: s, receiver: r, raw: raw}, nil
+func newCodec(raw net.Conn, k0 [32]byte, dir bool) codec {
+	return codec{raw: raw, k0: k0, dir: dir, emask: epochMask(k0, dir)}
+}
+
+func newConn(raw net.Conn, k0 [32]byte, client bool) *Conn {
+	s := &sender{codec: newCodec(raw, k0, client)}
+	r := &receiver{codec: newCodec(raw, k0, !client)}
+	return &Conn{sender: s, receiver: r, raw: raw}
 }
 
 func makeNonce(base [12]byte, seq uint64) [12]byte {
@@ -104,35 +97,21 @@ func writeAll(w io.Writer, src []byte) error {
 	return nil
 }
 
-func (s *sender) setEpoch(epoch uint64) error {
-	if s.ready && s.epoch == epoch {
+func (c *codec) setEpoch(epoch uint64) error {
+	if c.ready && c.epoch == epoch {
 		return nil
 	}
-	key, base := deriveDataMaterial(s.k0, s.dir, epoch)
+	key, base := deriveDataMaterial(c.k0, c.dir, epoch)
 	aead, err := newAEAD(key)
 	if err != nil {
 		return err
 	}
-	s.aead, s.base, s.epoch, s.ready = aead, base, epoch, true
-	s.smask = seqMask(s.k0, s.dir, epoch)
+	c.aead, c.base, c.epoch, c.ready = aead, base, epoch, true
+	c.smask = seqMask(c.k0, c.dir, epoch)
 	return nil
 }
 
-func (r *receiver) setEpoch(epoch uint64) error {
-	if r.ready && r.epoch == epoch {
-		return nil
-	}
-	key, base := deriveDataMaterial(r.k0, r.dir, epoch)
-	aead, err := newAEAD(key)
-	if err != nil {
-		return err
-	}
-	r.aead, r.base, r.epoch, r.ready = aead, base, epoch, true
-	r.smask = seqMask(r.k0, r.dir, epoch)
-	return nil
-}
-
-func (s *sender) encode(epoch, seq uint64, p []byte) ([]byte, error) {
+func (c *codec) encode(epoch, seq uint64, p []byte) ([]byte, error) {
 	if len(p) == 0 {
 		return nil, fmt.Errorf("%w: empty packet", ErrProtocol)
 	}
@@ -140,45 +119,43 @@ func (s *sender) encode(epoch, seq uint64, p []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: payload %d", ErrTooLarge, len(p))
 	}
 	padLen := randomPadLen(maxDataPad)
-	overhead := s.aead.Overhead()
+	overhead := c.aead.Overhead()
 	plainLen := 1 + len(p) + padLen
 	frameLen := frameHeaderSize + plainLen + overhead
 	if frameLen > 0xffff {
 		return nil, fmt.Errorf("%w: frame %d", ErrTooLarge, frameLen)
 	}
-	if cap(s.pt) < plainLen {
-		s.pt = make([]byte, plainLen)
+	if cap(c.pt) < plainLen {
+		c.pt = make([]byte, plainLen)
 	} else {
-		s.pt = s.pt[:plainLen]
+		c.pt = c.pt[:plainLen]
 	}
-	s.pt[0] = byte(padLen)
-	copy(s.pt[1:], p)
-	fillRandom(s.pt[1+len(p):])
+	c.pt[0] = byte(padLen)
+	copy(c.pt[1:], p)
+	fillRandom(c.pt[1+len(p):])
 
 	need := 2 + frameLen
-	if cap(s.buf) < need {
-		s.buf = make([]byte, need)
+	if cap(c.buf) < need {
+		c.buf = make([]byte, need)
 	} else {
-		s.buf = s.buf[:need]
+		c.buf = c.buf[:need]
 	}
-	binary.BigEndian.PutUint16(s.buf[:2], uint16(frameLen))
+	binary.BigEndian.PutUint16(c.buf[:2], uint16(frameLen))
 	var eh [epochSize]byte
 	binary.BigEndian.PutUint64(eh[:], epoch)
-	xorInto(eh[:], s.emask[:])
-	copy(s.buf[2:2+epochSize], eh[:])
+	xorInto(eh[:], c.emask[:])
+	copy(c.buf[2:2+epochSize], eh[:])
 	var sh [seqSize]byte
 	binary.BigEndian.PutUint64(sh[:], seq)
-	xorInto(sh[:], s.smask[:])
-	copy(s.buf[2+epochSize:2+frameHeaderSize], sh[:])
-	nonce := makeNonce(s.base, seq)
+	xorInto(sh[:], c.smask[:])
+	copy(c.buf[2+epochSize:2+frameHeaderSize], sh[:])
+	nonce := makeNonce(c.base, seq)
 	aad := makeAAD(epoch, seq)
-	sealed := s.aead.Seal(s.buf[:2+frameHeaderSize], nonce[:], s.pt, aad[:])
+	sealed := c.aead.Seal(c.buf[:2+frameHeaderSize], nonce[:], c.pt, aad[:])
 	return sealed, nil
 }
 
 func (s *sender) writePacket(p []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil {
 		return s.err
 	}
@@ -201,35 +178,35 @@ func (s *sender) writePacket(p []byte) error {
 	return nil
 }
 
-func (r *receiver) decode(frame []byte) ([]byte, error) {
+func (c *codec) decode(frame []byte) ([]byte, error) {
 	if len(frame) < minFrameLen || len(frame) > maxFrameLen {
 		return nil, fmt.Errorf("%w: frame length %d", ErrProtocol, len(frame))
 	}
-	xorInto(frame[:epochSize], r.emask[:])
+	xorInto(frame[:epochSize], c.emask[:])
 	epoch := binary.BigEndian.Uint64(frame[:epochSize])
 	now := epochOf(timeNow())
 	if !epochWithin(epoch, now) {
 		return nil, fmt.Errorf("%w: epoch %d now %d", ErrClock, epoch, now)
 	}
-	if r.ready && epoch < r.epoch {
-		return nil, fmt.Errorf("%w: epoch went backwards %d < %d", ErrProtocol, epoch, r.epoch)
+	if c.ready && epoch < c.epoch {
+		return nil, fmt.Errorf("%w: epoch went backwards %d < %d", ErrProtocol, epoch, c.epoch)
 	}
-	if err := r.setEpoch(epoch); err != nil {
+	if err := c.setEpoch(epoch); err != nil {
 		return nil, err
 	}
-	xorInto(frame[epochSize:frameHeaderSize], r.smask[:])
+	xorInto(frame[epochSize:frameHeaderSize], c.smask[:])
 	seq := binary.BigEndian.Uint64(frame[epochSize:frameHeaderSize])
-	if seq != r.seq {
-		return nil, fmt.Errorf("%w: got %d want %d", ErrSequence, seq, r.seq)
+	if seq != c.seq {
+		return nil, fmt.Errorf("%w: got %d want %d", ErrSequence, seq, c.seq)
 	}
-	nonce := makeNonce(r.base, seq)
+	nonce := makeNonce(c.base, seq)
 	aad := makeAAD(epoch, seq)
 	ciphertext := frame[frameHeaderSize:]
-	plain, err := r.aead.Open(r.pt[:0], nonce[:], ciphertext, aad[:])
+	plain, err := c.aead.Open(c.pt[:0], nonce[:], ciphertext, aad[:])
 	if err != nil {
 		return nil, ErrAuth
 	}
-	r.pt = plain[:0]
+	c.pt = plain[:0]
 	if len(plain) < 2 {
 		return nil, fmt.Errorf("%w: short plaintext %d", ErrProtocol, len(plain))
 	}
@@ -241,7 +218,7 @@ func (r *receiver) decode(frame []byte) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("%w: empty payload", ErrProtocol)
 	}
-	r.seq++
+	c.seq++
 	return payload, nil
 }
 
@@ -304,14 +281,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
+	c.sender.mu.Lock()
+	defer c.sender.mu.Unlock()
 	done := 0
 	for len(p) > 0 {
-		n := len(p)
-		if n > maxPlain {
-			n = maxPlain
-		}
+		n := min(len(p), maxPlain)
 		if err := c.sender.writePacket(p[:n]); err != nil {
 			return done, err
 		}

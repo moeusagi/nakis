@@ -98,7 +98,7 @@ nakis key -out paw.key
 }
 ```
 
-`security` 默认 `tls`，只能填 `tls` 或 `enc`。TLS 模式下还可用 `sni`、`tls_pins`、`ech` 等 TLS 字段；ENC 模式不接受任何 TLS 字段（SNI / 证书 / pin / ECH 等），服务端也不会出现 `tls_cert`、`tls_key`、`ech_keys`。两种安全层都直接跑在 TCP 上，不复用上下行双连接。
+`security` 默认 `tls`，只能填 `tls` 或 `enc`。TLS 模式下还可用 `sni`、`tls_pins`、`ech_config` 等 TLS 字段；ENC 模式不接受任何 TLS 字段（SNI / 证书 / pin / ECH 等），服务端也不会出现 `tls_cert`、`tls_key`、`ech_keys`。两种安全层都直接跑在 TCP 上，不复用上下行双连接。
 
 分享链接格式：
 

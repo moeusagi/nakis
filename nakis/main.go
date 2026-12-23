@@ -70,6 +70,16 @@ func main() {
 	}
 }
 
+func die(tag string, err error) {
+	fmt.Fprintln(os.Stderr, tag+":", err)
+	os.Exit(1)
+}
+
+func usageErr(tag, msg string) {
+	fmt.Fprintln(os.Stderr, tag+":", msg)
+	os.Exit(2)
+}
+
 func prep(name string, args []string, fallback string, extra func(*flag.FlagSet)) (string, *slog.Logger, *slog.LevelVar, bool, context.Context, context.CancelFunc) {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	path := fs.String("c", fallback, "path to json config file")
@@ -169,8 +179,7 @@ func makeCert(args []string) {
 	out := fs.String("out", ".", "directory for cert.pem and key.pem")
 	_ = fs.Parse(args)
 	if *name == "" {
-		fmt.Fprintln(os.Stderr, "cert: -name is required")
-		os.Exit(2)
+		usageErr("cert", "-name is required")
 	}
 	var names []string
 	for _, n := range strings.Split(*name, ",") {
@@ -180,24 +189,20 @@ func makeCert(args []string) {
 	}
 	certPEM, keyPEM, pin, err := secure.HatchCert(names...)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "cert:", err)
-		os.Exit(1)
+		die("cert", err)
 	}
 	if err := os.MkdirAll(*out, 0o755); err != nil {
-		fmt.Fprintln(os.Stderr, "cert:", err)
-		os.Exit(1)
+		die("cert", err)
 	}
-	if err := os.WriteFile(filepath.Join(*out, "cert.pem"), certPEM, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, "cert:", err)
-		os.Exit(1)
+	certPath, keyPath := filepath.Join(*out, "cert.pem"), filepath.Join(*out, "key.pem")
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		die("cert", err)
 	}
-	if err := os.WriteFile(filepath.Join(*out, "key.pem"), keyPEM, 0o600); err != nil {
-		fmt.Fprintln(os.Stderr, "cert:", err)
-		os.Exit(1)
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		die("cert", err)
 	}
 	fmt.Printf("wrote %s and %s\n\nserver.json:\n  \"tls_cert\": %q,\n  \"tls_key\": %q\n\nclient.json:\n  \"tls_pins\": [%q]\n",
-		filepath.Join(*out, "cert.pem"), filepath.Join(*out, "key.pem"),
-		filepath.Join(*out, "cert.pem"), filepath.Join(*out, "key.pem"), pin)
+		certPath, keyPath, certPath, keyPath, pin)
 }
 
 func makeECH(args []string) {
@@ -207,35 +212,36 @@ func makeECH(args []string) {
 	out := fs.String("out", "", "write ech_keys.json and ech_config.txt into this directory instead of printing")
 	_ = fs.Parse(args)
 	if *id < 0 || *id > 255 {
-		fmt.Fprintln(os.Stderr, "ech: -id must be 0..255")
-		os.Exit(2)
+		usageErr("ech", "-id must be 0..255")
 	}
 	if *public == "" {
-		fmt.Fprintln(os.Stderr, "ech: -public-name is required")
-		os.Exit(2)
+		usageErr("ech", "-public-name is required")
 	}
 	kit, err := secure.HatchECH(*public, byte(*id))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "ech:", err)
-		os.Exit(1)
+		die("ech", err)
 	}
+	keys := []secure.ECH{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}
 	if *out != "" {
-		keys, _ := json.Marshal([]config.ECH{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}})
-		if err := os.MkdirAll(*out, 0o755); err != nil {
-			fmt.Fprintln(os.Stderr, "ech:", err)
-			os.Exit(1)
+		raw, err := json.Marshal(keys)
+		if err != nil {
+			die("ech", err)
 		}
-		if err := os.WriteFile(filepath.Join(*out, "ech_keys.json"), keys, 0o600); err != nil {
-			fmt.Fprintln(os.Stderr, "ech:", err)
-			os.Exit(1)
+		if err := os.MkdirAll(*out, 0o755); err != nil {
+			die("ech", err)
+		}
+		if err := os.WriteFile(filepath.Join(*out, "ech_keys.json"), raw, 0o600); err != nil {
+			die("ech", err)
 		}
 		if err := os.WriteFile(filepath.Join(*out, "ech_config.txt"), []byte(kit.ConfigList+"\n"), 0o644); err != nil {
-			fmt.Fprintln(os.Stderr, "ech:", err)
-			os.Exit(1)
+			die("ech", err)
 		}
 		return
 	}
-	server, _ := json.MarshalIndent([]config.ECH{{Config: kit.Config, Key: kit.PrivateKey, Retry: true}}, "  ", "  ")
+	server, err := json.MarshalIndent(keys, "  ", "  ")
+	if err != nil {
+		die("ech", err)
+	}
 	fmt.Printf("server.json:\n  \"ech_keys\": %s\n\nclient.json:\n  \"ech_config\": %q\n", server, kit.ConfigList)
 }
 
@@ -243,20 +249,14 @@ func makeKey(args []string) {
 	fs := flag.NewFlagSet("key", flag.ExitOnError)
 	out := fs.String("out", "", "write the base64 key to this file instead of printing snippets")
 	_ = fs.Parse(args)
-	var k paw.Key
-	for {
-		var err error
-		if k, err = paw.Hatch(); err == nil {
-			break
-		}
-		fmt.Fprintln(os.Stderr, "key:", err)
-		os.Exit(1)
+	k, err := paw.Hatch()
+	if err != nil {
+		die("key", err)
 	}
 	text := k.String()
 	if *out != "" {
 		if err := os.WriteFile(*out, []byte(text+"\n"), 0o600); err != nil {
-			fmt.Fprintln(os.Stderr, "key:", err)
-			os.Exit(1)
+			die("key", err)
 		}
 		return
 	}
@@ -274,17 +274,14 @@ func makeLink(args []string) {
 	name := fs.String("name", "", "node name shown in the client")
 	dec := fs.String("d", "", "link to decode")
 	_ = fs.Parse(args)
-	fail := func(err error) {
-		fmt.Fprintln(os.Stderr, "link:", err)
-		os.Exit(1)
-	}
+	fail := func(err error) { die("link", err) }
 	switch {
 	case *dec != "":
 		node, err := link.ReadLink(*dec)
 		if err != nil {
 			fail(err)
 		}
-		printClientJSON(node)
+		printClientJSON(node.Config)
 	case *spath != "":
 		if *host == "" {
 			fail(errors.New("-host is required with -s"))
@@ -327,8 +324,11 @@ func makeLink(args []string) {
 	}
 }
 
-func printClientJSON(n link.Bud) {
-	out, _ := json.MarshalIndent(n.Config, "", "  ")
+func printClientJSON(c config.Client) {
+	out, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		die("json", err)
+	}
 	fmt.Println(string(out))
 }
 
@@ -358,16 +358,15 @@ func makeSub(args []string) {
 	index := fs.Int("n", 0, "print node number N (1-based) as client.json")
 	_ = fs.Parse(foldArgs(args))
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "sub: give a file path or an http(s) URL")
-		os.Exit(2)
+		usageErr("sub", "give a file path or an http(s) URL")
 	}
 	src := fs.Arg(0)
 	var body []byte
 	var err error
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 		hc := http.Client{Timeout: 20 * time.Second}
-		var resp *http.Response
-		if resp, err = hc.Get(src); err == nil {
+		resp, err := hc.Get(src)
+		if err == nil {
 			defer resp.Body.Close()
 			if resp.StatusCode != 200 {
 				err = fmt.Errorf("server answered %s", resp.Status)
@@ -375,27 +374,24 @@ func makeSub(args []string) {
 				body, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 			}
 		}
-	} else {
-		body, err = os.ReadFile(src)
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "sub:", err)
-		os.Exit(1)
+		if err != nil {
+			die("sub", err)
+		}
+	} else if body, err = os.ReadFile(src); err != nil {
+		die("sub", err)
 	}
 	nodes, errs := link.ReadSub(body)
 	for _, e := range errs {
 		fmt.Fprintln(os.Stderr, "sub: skipped:", e)
 	}
 	if len(nodes) == 0 {
-		fmt.Fprintln(os.Stderr, "sub: no usable nodes")
-		os.Exit(1)
+		die("sub", errors.New("no usable nodes"))
 	}
 	if *index > 0 {
 		if *index > len(nodes) {
-			fmt.Fprintf(os.Stderr, "sub: only %d nodes\n", len(nodes))
-			os.Exit(1)
+			die("sub", fmt.Errorf("only %d nodes", len(nodes)))
 		}
-		printClientJSON(nodes[*index-1])
+		printClientJSON(nodes[*index-1].Config)
 		return
 	}
 	for i, n := range nodes {
