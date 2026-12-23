@@ -83,7 +83,7 @@ nakis key -out paw.key
   "key": "<32-byte-base64-key>",
   "security": "tls",
   "sni": "example.com",
-  "tls_pins": ["<self-signed-cert-sha256>"]
+  "tls_pins": ["<spki-sha256>"]
 }
 ```
 
@@ -117,7 +117,7 @@ Nakis 在 TCP 上承载一套复用层，复用层里同时跑流与 datagram；
 
 | `security` | 说明 |
 | --- | --- |
-| `tls`（默认） | TCP 上跑标准 TLS 1.3 + HMAC 绑定认证，支持证书指纹、系统 CA 与 ECH；提供前向保密 |
+| `tls`（默认） | TCP 上跑标准 TLS 1.3 + HMAC 绑定认证，支持证书公钥指纹、系统 CA 与 ECH；提供前向保密 |
 | `enc` | 自定义「海豹」握手与帧格式，统一密钥双向认证 + ChaCha20-Poly1305，密钥每 2 分钟轮换；不启用证书、ECH、SNI |
 
 ENC 说明：

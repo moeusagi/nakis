@@ -434,7 +434,7 @@ make_cert() {
   local names=${HOSTS:-localhost}
   "$BIN" cert -name "$names" -out "$CONF" >/dev/null || die "生成证书失败"
   chmod 644 "$CONF/cert.pem"; chmod 600 "$CONF/key.pem"
-  ok "已生成自签证书（${names}），链接里会带上它的指纹"
+  ok "已生成自签证书（${names}），链接里会带上它的公钥指纹"
 }
 
 sync_own_cert() {
@@ -542,7 +542,7 @@ show_links() {
     echo "${C_D}ENC：链接内含统一密钥，请像密码一样保密；更换密钥后旧链接会立刻失效。${C_0}"
     echo "${C_D}ENC 直接走在 TCP 上，不提供证书 / ECH / 前向保密；高敏感场景请切换到 TLS。${C_0}"
   else
-    echo "${C_D}TLS：自签证书的指纹已写进链接；换地址或换证书后请重新复制链接。${C_0}"
+    echo "${C_D}TLS：自签证书的公钥指纹已写进链接；换地址或换证书后请重新复制链接。${C_0}"
   fi
   echo "${C_D}云服务器记得在安全组放行 TCP ${PUBLIC_PORT:-$PORT}（TLS 与 ENC 都只走 TCP，无需放行 UDP）。${C_0}"
   echo
@@ -745,7 +745,7 @@ cert_pin_hex() {
   local file=${1:-$CONF/cert.pem}
   command -v openssl >/dev/null 2>&1 || return 1
   [ -r "$file" ] || return 1
-  openssl x509 -in "$file" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//' | tr -d ':' | tr 'A-F' 'a-f'
+  openssl x509 -in "$file" -noout -pubkey 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 2>/dev/null | awk '{print $NF}' | tr 'A-F' 'a-f'
 }
 
 first_link_pin() {
@@ -764,7 +764,7 @@ print_next_steps() {
   if [ "$SECURITY" = enc ]; then
     echo "  6) ENC 依赖服务端时钟（容差约 2 分钟），脚本已配置校时；排障可运行：nakisctl timesync / nakisctl check。"
   elif [ "$TLS_MODE" = self ]; then
-    echo "  6) 自签证书指纹在链接里；换服务器地址后请重新运行 nakisctl link 并更新客户端。"
+    echo "  6) 自签证书的公钥指纹在链接里；换服务器地址后请重新运行 nakisctl link 并更新客户端。"
   fi
   echo
 }
@@ -870,7 +870,7 @@ do_security() {
   if [ -z "$target" ]; then
     interactive || die "请指定：nakisctl security tls|enc"
     choose SECURITY "选择安全层：" \
-      "tls TLS 1.3 + 证书指纹（默认，支持 ECH / SNI / 前向保密）" \
+      "tls TLS 1.3 + 公钥指纹（默认，支持 ECH / SNI / 前向保密）" \
       "enc 统一密钥双向认证 + ChaCha20-Poly1305（无需证书；每 2 分钟密钥轮换，自动配置校时）"
     target=$SECURITY
   fi
@@ -886,7 +886,7 @@ do_security() {
   if [ "$target" = enc ]; then
     echo "${C_Y}提醒：客户端需要支持 ENC 并导入上面的新链接；ENC 直接走 TCP，链接带统一密钥，请保密。${C_0}"
   else
-    echo "${C_Y}提醒：TLS 链接里的证书指纹已更新；请重新导入上面的新链接。${C_0}"
+    echo "${C_Y}提醒：TLS 链接里的证书公钥指纹已更新；请重新导入上面的新链接。${C_0}"
   fi
 }
 
@@ -983,7 +983,7 @@ do_detail() {
       echo "  证书有效期：$(cert_field -dates | tr '\n' ' ')"
       local cpin lp
       cpin=$(cert_pin_hex 2>/dev/null || true)
-      echo "  证书 SHA-256 指纹：${cpin:-取不到}"
+      echo "  证书公钥 SHA-256 指纹：${cpin:-取不到}"
       if [ -f "$CONF/links.txt" ]; then
         lp=$(first_link_pin 2>/dev/null || true)
         if [ "$TLS_MODE" = self ] && [ -n "$lp" ]; then
@@ -1021,7 +1021,7 @@ do_detail() {
   avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
   echo "  拥塞控制：${cc:-取不到}（可用：${avail:-取不到}）"
   echo
-  echo "${C_B}分享链接${C_0}${C_D}（链接含密钥 / 证书指纹，注意屏幕保密）${C_0}"
+  echo "${C_B}分享链接${C_0}${C_D}（链接含密钥 / 证书公钥指纹，注意屏幕保密）${C_0}"
   local h out n=0
   while IFS= read -r h; do
     [ -n "$h" ] || continue
@@ -1127,7 +1127,7 @@ do_check() {
       cpin=$(cert_pin_hex 2>/dev/null || true)
       lp=$(first_link_pin 2>/dev/null || true)
       if [ -n "$cpin" ] && [ -n "$lp" ] && [ "$cpin" != "$lp" ]; then
-        warn "links.txt 里的证书指纹与当前 cert.pem 不一致，请运行 nakisctl link 重建链接"
+        warn "links.txt 里的证书公钥指纹与当前 cert.pem 不一致，请运行 nakisctl link 重建链接"
         notes=$((notes + 1))
       fi
     fi
@@ -1252,7 +1252,7 @@ do_status() {
     echo "  安全层：ENC（统一密钥双向认证 + ChaCha20-Poly1305；直接走 TCP，防火墙只需 TCP）"
   else
     echo "  安全层：TLS 1.3  证书模式：$TLS_MODE  ECH：$([ "$ECH" = 1 ] && echo "开（$ECH_PUBLIC）" || echo 关)"
-    [ "$TLS_MODE" = self ] && echo "  证书指纹：$(first_link_pin 2>/dev/null || true)"
+    [ "$TLS_MODE" = self ] && echo "  证书公钥指纹：$(first_link_pin 2>/dev/null || true)"
   fi
   echo "  密钥指纹：$(hash_hex "$KEY" | cut -c1-16)…  密钥文件：$CONF/paw.key（权限 $(file_mode "$CONF/paw.key")）"
   echo "  地址：$HOSTS    节点名：$NODE_NAME"
@@ -1320,7 +1320,7 @@ menu_security() {
     case "$p" in
       1) do_security; pause ;;
       2) yesno "重新生成后所有旧链接立刻失效，继续吗？" n && do_key; pause ;;
-      3) yesno "重新生成后旧链接里的证书指纹失效，继续吗？" n && do_cert; pause ;;
+      3) yesno "重新生成后旧链接里的证书公钥指纹失效，继续吗？" n && do_cert; pause ;;
       4) yesno "重新生成后旧链接里的 ECH 配置失效，继续吗？" n && do_ech; pause ;;
       5) do_sync_cert; pause ;;
       0|q|"") return 0 ;;
@@ -1422,7 +1422,7 @@ nakis 服务端一键脚本（只管服务端；客户端请用支持 nakis:// �
   start | stop | restart | status
   logs [-f]    查看日志，-f 持续跟随
   update       拉最新源码并重新编译，保留全部配置
-  cert         重新生成自签证书（旧链接里的指纹会失效）
+  cert         重新生成自签证书（旧链接里的公钥指纹会失效）
   ech          重新生成 ECH 密钥
   sync-cert    把你自己的证书重新复制进来（续期之后用）
   tune         手动执行系统调优（2G Swap + BBR 参数）
@@ -1785,7 +1785,7 @@ wizard() {
   prompt NODE_NAME "节点名称（客户端里显示）"
 
   choose SECURITY "安全层：" \
-    "tls TLS 1.3 + 证书指纹（默认，支持 SNI / ECH / 前向保密）" \
+    "tls TLS 1.3 + 公钥指纹（默认，支持 SNI / ECH / 前向保密）" \
     "enc 统一密钥双向认证 + ChaCha20-Poly1305（无需证书，直接走 TCP；自动配置校时）"
   if [ -z "$KEY" ]; then KEY=$(new_key); fi
   prompt KEY "统一密钥（TLS 认证与 ENC 共用；回车保持，粘贴自己的，输入 - 重新生成）" opt
@@ -1802,7 +1802,7 @@ wizard() {
 
   if [ "$SECURITY" = tls ]; then
     wiz_choose TLS_MODE "TLS 证书方式：" \
-      "self 自签证书（推荐，链接里自带证书指纹，无需域名）" \
+      "self 自签证书（推荐，链接里自带公钥指纹，无需域名）" \
       "own 使用你自己的证书（域名 + 受信任证书，如 Let's Encrypt）"
     if [ "$TLS_MODE" = own ]; then
       echo "  ${C_D}自有证书需要填写文件路径（续期后运行 nakisctl sync-cert）${C_0}"
